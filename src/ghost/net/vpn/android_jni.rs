@@ -137,6 +137,7 @@ const MAGIC: &[u8; 5] = crate::ghost::net::vpn::hub::VPN_PAYLOAD_MAGIC;
 const GHOST_BYE_MAGIC: &[u8] = crate::ghost::net::vpn::hub::GHOST_BYE_MAGIC;
 const GHOST_PEX_MAGIC: &[u8] = b"GHOST_PEX_____";
 const GHOST_KA_MAGIC: &[u8] = b"KA";
+const GHOST_KP_MAGIC: &[u8] = b"KP";
 
 fn control_frame(
     key: &[u8; 32],
@@ -250,8 +251,9 @@ fn receiver_open(
                                         return Some(GHOST_BYE_MAGIC.to_vec());
                                     } else if payload.starts_with(GHOST_PEX_MAGIC) {
                                         return Some(payload.to_vec());
-                                    } else if payload == GHOST_KA_MAGIC {
-                                        return Some(GHOST_KA_MAGIC.to_vec());
+                                    } else if payload == GHOST_KA_MAGIC || payload == GHOST_KP_MAGIC
+                                    {
+                                        return Some(payload.to_vec());
                                     }
                                 }
                             }
@@ -309,8 +311,8 @@ fn receiver_open(
         Some(GHOST_BYE_MAGIC.to_vec())
     } else if payload.starts_with(GHOST_PEX_MAGIC) {
         Some(payload.to_vec())
-    } else if payload == GHOST_KA_MAGIC {
-        Some(GHOST_KA_MAGIC.to_vec())
+    } else if payload == GHOST_KA_MAGIC || payload == GHOST_KP_MAGIC {
+        Some(payload.to_vec())
     } else {
         alog!("receiver_open: bad magic prefix in decrypted payload");
         None
@@ -1273,7 +1275,7 @@ pub fn drain_once(core: &mut AndroidCore, buf: &mut [u8]) -> bool {
                             handle_pex_payload(core, &sock, &wire);
                             return false;
                         }
-                        if wire == GHOST_KA_MAGIC {
+                        if wire == GHOST_KA_MAGIC || wire == GHOST_KP_MAGIC {
                             core.state.note_inbound();
                             return false;
                         }
@@ -1718,9 +1720,12 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_setLanIp(
         return;
     };
     let raw: String = s.into();
-    if let Ok(v4) = raw.trim().parse::<std::net::Ipv4Addr>() {
-        if !v4.is_loopback() && !v4.is_unspecified() {
+    match raw.trim().parse::<std::net::Ipv4Addr>() {
+        Ok(v4) if !v4.is_loopback() && !v4.is_unspecified() => {
             *core.lan_ip.lock() = Some(v4);
+        }
+        _ => {
+            *core.lan_ip.lock() = None;
         }
     }
 }
@@ -1872,7 +1877,7 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_getActiveHub(
     let Some(core) = (unsafe { (ptr as *mut AndroidCore).as_ref() }) else {
         return std::ptr::null_mut();
     };
-    let hub_str = if core.session_key.lock().is_some() {
+    let hub_str = if core.session_key.lock().is_some() && is_tunnel_healthy(core) {
         core.hub_addr.map(|a| a.to_string()).unwrap_or_default()
     } else {
         String::new()

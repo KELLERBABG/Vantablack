@@ -1009,6 +1009,18 @@ pub(crate) async fn handle_pkt(
         }
 
         if let Some(payload) = frame_payload(pt) {
+            if payload == b"KA" {
+                if let Some(sess) = node.sessions.get(&peer_fp) {
+                    let rctx = SealCtx::from_session(&sess);
+                    drop(sess);
+                    let frame = seal_single(&rctx, b"KP");
+                    let _ = sock.send_to(&frame, *src).await;
+                }
+                return;
+            }
+            if payload == b"KP" {
+                return;
+            }
             if let Some(rest) = payload.strip_prefix(b"CHAT!") {
                 let msg = String::from_utf8_lossy(rest)
                     .trim_end_matches('\0')
