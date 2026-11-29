@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.8.8] — 2026-11-29
+
+- **Fixed PC Daemon `DashMap` Deadlock (`src/daemon/node.rs`):**
+  - Eliminated a critical self-deadlock in the keepalive loop where `for e in nc.sessions.iter()` re-entered `nc.sessions.iter()` and held a writer-preferring `parking_lot::RwLock` shard read guard across `send3_mixed(...).await`, freezing all 4 Tokio workers and wedging the local control server (`127.0.0.1:2270` — `/api/update/check`, `/api/status`, `/api/topology`).
+  - Keepalives now snapshot idle `(peer_fp, SealCtx, SocketAddr)` into a `Vec` and drop all `DashMap` guards before awaiting network sends.
+
+---
+
 ## [3.8.7] — 2026-11-29
 
 - **Android QR / Invite Link Pairing Fix (`src/ghost/net/vpn/android_jni.rs`, `android/app/src/main/kotlin/dev/globalghost/net/MainActivity.kt`):**
