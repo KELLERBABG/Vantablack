@@ -2055,6 +2055,7 @@ pub(crate) async fn run_node(
                 sleep(Duration::from_secs(15)).await;
                 let configured = nc.keepalive_interval_secs.load(Ordering::Relaxed);
                 let idle_timeout = Duration::from_secs(configured.clamp(10, 20));
+                let mut ka_batch: Vec<(String, SealCtx, SocketAddr)> = Vec::new();
                 for e in nc.sessions.iter() {
                     let idle = e
                         .guard
@@ -2073,27 +2074,21 @@ pub(crate) async fn run_node(
                                 .last_activity = std::time::Instant::now();
                             continue;
                         }
-                        tracing::debug!("Sending keepalive to {}", e.peer_fingerprint);
-                        let ka_ctx = SealCtx::from_session(&e);
-                        let (f, tag) = enc_split(&ka_ctx, b"KA");
                         let tgt = e.peer_fingerprint.clone();
-                        let t = nc
-                            .sessions
-                            .iter()
-                            .find_map(|entry| {
-                                if entry.key() == &tgt {
-                                    pa2.get(&tgt).map(|v| *v.value())
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(SocketAddr::from(([127, 0, 0, 1], 0)));
-                        send3_mixed(Arc::clone(&nc.socket), &t, &ka_ctx, &f, &tag).await;
-                        e.guard
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .last_activity = std::time::Instant::now();
+                        if let Some(addr) = pa2.get(&tgt).map(|v| *v.value()) {
+                            let ka_ctx = SealCtx::from_session(&e);
+                            e.guard
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .last_activity = std::time::Instant::now();
+                            ka_batch.push((tgt, ka_ctx, addr));
+                        }
                     }
+                }
+                for (tgt, ka_ctx, addr) in ka_batch {
+                    tracing::debug!("Sending keepalive to {}", tgt);
+                    let (f, tag) = enc_split(&ka_ctx, b"KA");
+                    send3_mixed(Arc::clone(&nc.socket), &addr, &ka_ctx, &f, &tag).await;
                 }
             }
         });
