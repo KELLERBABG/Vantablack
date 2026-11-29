@@ -740,9 +740,13 @@ pub(crate) async fn http_bootstrap(mesh_port: u16, node_fp: Option<&str>) -> Vec
     }
 
     let lan_ip = detect_lan_ip();
+    let wan_port = vantablack::ghost::net::mesh::wan_telemetry_snapshot()
+        .public_addr
+        .map(|a| a.port())
+        .unwrap_or(mesh_port);
     let base_url =
         std::env::var("GHOST_BOOTSTRAP_URL").unwrap_or_else(|_| DEFAULT_BOOTSTRAP_URL.to_string());
-    let mut url = base_url.replace("port=55225", &format!("port={}", mesh_port));
+    let mut url = base_url.replace("port=55225", &format!("port={}", wan_port));
     if let Some(fp) = node_fp {
         let sep = if url.contains('?') { '&' } else { '?' };
         url.push_str(&format!("{}id={}&lan={}:{}", sep, fp, lan_ip, mesh_port));
