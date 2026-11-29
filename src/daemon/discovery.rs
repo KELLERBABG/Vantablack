@@ -713,35 +713,31 @@ fn rendezvous_bootstrap(node_fp: Option<&str>) -> Vec<SocketAddr> {
 }
 
 pub(crate) async fn http_bootstrap(mesh_port: u16, node_fp: Option<&str>) -> Vec<SocketAddr> {
+    let mut merged: Vec<SocketAddr> = Vec::new();
     let (v2_cached, legacy_addrs) = load_tier1_peer_cache();
-    if !v2_cached.is_empty() {
-        return v2_cached.into_iter().map(|d| d.endpoint).collect();
+    for d in v2_cached {
+        if !merged.contains(&d.endpoint) {
+            merged.push(d.endpoint);
+        }
+        for lan in d.lan_endpoints {
+            if !merged.contains(&lan) {
+                merged.push(lan);
+            }
+        }
     }
-    if !legacy_addrs.is_empty() {
-        return legacy_addrs;
+    for a in legacy_addrs {
+        if !merged.contains(&a) {
+            merged.push(a);
+        }
     }
+
     if std::env::var("GHOST_RENDEZVOUS_URL")
         .ok()
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false)
     {
-        return Vec::new();
+        return merged;
     }
-
-    let Some(swarm_secret) = resolve_swarm_secret_for_discovery() else {
-        return Vec::new();
-    };
-    let now_epoch_hour = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        / 3600;
-    let epoch_key = vantablack::ghost::net::discovery::BlindRendezvous::derive_epoch_key(
-        swarm_secret.as_bytes(),
-        now_epoch_hour,
-    );
-    let slot_id = vantablack::ghost::net::discovery::BlindRendezvous::derive_slot_id(&epoch_key, 0);
-    let _slot_hex = hex::encode(slot_id);
 
     let lan_ip = detect_lan_ip();
     let base_url =
@@ -759,7 +755,7 @@ pub(crate) async fn http_bootstrap(mesh_port: u16, node_fp: Option<&str>) -> Vec
         Ok(c) => c,
         Err(e) => {
             tracing::warn!("HTTP bootstrap: failed to build client: {e}");
-            return Vec::new();
+            return merged;
         }
     };
 
@@ -771,20 +767,29 @@ pub(crate) async fn http_bootstrap(mesh_port: u16, node_fp: Option<&str>) -> Vec
                     count = peers.len(),
                     "HTTP bootstrap: registered with tracker, learned peers"
                 );
-                if peers.is_empty() {
+                for p in peers {
+                    if !merged.contains(&p) {
+                        merged.push(p);
+                    }
+                }
+                if merged.is_empty() {
                     rendezvous_bootstrap(node_fp)
                 } else {
-                    peers
+                    merged
                 }
             }
             Err(e) => {
                 tracing::warn!("HTTP bootstrap: JSON parse error: {e}");
-                Vec::new()
+                merged
             }
         },
         Err(e) => {
             tracing::warn!("HTTP bootstrap: request failed: {e}");
-            rendezvous_bootstrap(node_fp)
+            if merged.is_empty() {
+                rendezvous_bootstrap(node_fp)
+            } else {
+                merged
+            }
         }
     }
 }

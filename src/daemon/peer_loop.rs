@@ -809,6 +809,10 @@ pub(crate) async fn handle_pkt(
             }
         }
 
+        if let Some(np) = nat_puncher {
+            np.touch_peer(&peer_fp);
+        }
+
         if let Some(framed) = frame_payload(pt) {
             let is_bye = framed.starts_with(GHOST_BYE_MAGIC)
                 || (framed.len() > 5

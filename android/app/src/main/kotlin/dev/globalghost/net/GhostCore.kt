@@ -48,8 +48,14 @@ object GhostCore {
     /** Returns count of active authenticated peers (0 or 1) */
     external fun getPeersCount(ptr: Long): Int
 
-    /** Triggers autonomous Wi-Fi broadcast discovery sweep */
+    /** Triggers non-blocking Wi-Fi broadcast & unknown-peer discovery sweep */
     external fun scanLan(ptr: Long): Int
+
+    /** Provide the real Wi-Fi LAN IPv4 address (bypasses tun0 routing for subnet detection). */
+    external fun setLanIp(ptr: Long, lanIp: String)
+
+    /** Send encrypted keepalives to active hub and all known peers (keeps 5G CGNAT pinholes open). */
+    external fun sendKeepalives(ptr: Long)
 
     /** Connect to an external peer endpoint (from bootstrap tracker or manual). */
     external fun connectPeer(ptr: Long, peerAddr: String): Boolean
