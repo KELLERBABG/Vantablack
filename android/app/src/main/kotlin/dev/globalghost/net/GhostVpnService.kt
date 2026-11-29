@@ -324,6 +324,18 @@ class GhostVpnService : VpnService() {
                             }
                         } else {
                             currentHubAddr = "adblock"
+                            if (fullTunnelActive) {
+                                // Hub became unreachable (e.g. Wi-Fi -> 5G handover): drop back to DNS-only
+                                // Ad-Shield mode so 5G internet never blackholes while seeking a WAN peer.
+                                val downgraded = buildTun(fullTunnel = false)
+                                if (downgraded != null) {
+                                    val oldTun = tun
+                                    tun = downgraded
+                                    try { GhostCore.updateTun(ptr, downgraded.fd) } catch (_: Throwable) {}
+                                    try { oldTun?.close() } catch (_: Throwable) {}
+                                    fullTunnelActive = false
+                                }
+                            }
                         }
                         val known = GhostCore.getKnownPeers(ptr)
                             .split(",")
@@ -369,6 +381,9 @@ class GhostVpnService : VpnService() {
                 }
                 if (wasConnected && ptr != 0L) {
                     try { GhostCore.recordHandover(ptr) } catch (_: Throwable) {}
+                    if (!newIsWifi) {
+                        try { GhostCore.setLanIp(ptr, "") } catch (_: Throwable) {}
+                    }
                 }
             }
         }
@@ -496,7 +511,7 @@ class GhostVpnService : VpnService() {
         const val EXTRA_SEARCH_DOMAIN = "search_domain"
         const val EXTRA_RENDEZVOUS_URL = "rendezvous_url"
         const val EXTRA_INVITE = "invite"
-        const val DEFAULT_RENDEZVOUS_URL = ""
+        const val DEFAULT_RENDEZVOUS_URL = "https://red-star-512e.papababg02.workers.dev/peers?port=55225"
         @Volatile var isRunning = false
         @Volatile var activePtr: Long = 0L
         @Volatile var currentHubAddr: String = "auto"

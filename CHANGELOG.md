@@ -11,6 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.8.6] — 2026-11-29
+
+- **5G Handover Failover, Android Bootstrap Tracker & Keepalive Ack (`android/app/`, `src/ghost/net/vpn/android_jni.rs`, `src/daemon/peer_loop.rs`):**
+  - **Restored Android bootstrap tracker URL:** Set `GhostVpnService.DEFAULT_RENDEZVOUS_URL` to match PC's live Cloudflare bootstrap tracker (`https://red-star-512e.papababg02.workers.dev/peers?port=55225`) so 5G phones discover WAN peers automatically.
+  - **Eliminated 5G traffic blackhole on Wi-Fi → 5G handover:** `GhostCore_getActiveHub` now checks `is_tunnel_healthy()`, `GhostVpnService` automatically downgrades `tun` from full-tunnel back to DNS-only Ad-Shield mode whenever the active hub becomes unreachable (e.g., leaving Wi-Fi LAN onto 5G) until a WAN peer connects, and `setLanIp("")` clears stale Wi-Fi subnets on handover.
+  - **Eliminated 60s idle re-handshakes:** PC `peer_loop.rs` now echoes `b"KP"` keepalive acks on `b"KA"` frames (zero ping-pong), refreshing Android's `last_inbound_ms` even when idle.
+
+---
+
 ## [3.8.5] — 2026-11-29
 
 - **Mesh Convergence, Phone-to-Phone Pairing & 5G Stability Fixes (`src/daemon/`, `src/ghost/net/mesh.rs`, `src/ghost/net/vpn/android_jni.rs`, `android/app/`):**
