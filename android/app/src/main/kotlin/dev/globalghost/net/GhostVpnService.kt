@@ -266,18 +266,39 @@ class GhostVpnService : VpnService() {
             }
         }.apply { name = "ggn-drain"; start() }
 
-        // 5. Bootstrap sync: continuously register with Cloudflare Worker tracker, sweep LAN, and connect to known peers
+        // 5. Bootstrap sync: keep 5G NAT pinholes open every 15s, sync Cloudflare tracker, and sweep unknown LAN peers
         bootstrapThread = Thread {
+            var tick = 0
             while (running) {
                 try {
-                    // 1. Run local Wi-Fi LAN discovery sweep whenever tunnel is not healthy
+                    val lanIp = getLocalIpAddress()
                     try {
-                        GhostCore.scanLan(ptr)
+                        GhostCore.setLanIp(ptr, lanIp)
                     } catch (_: Throwable) {}
 
-                    // 2. Sync with Cloudflare Worker tracker
+                    // 1. Keep 5G CGNAT pinholes and PC peer sessions alive every 15s
+                    try {
+                        GhostCore.sendKeepalives(ptr)
+                    } catch (_: Throwable) {}
+
+                    // 2. Non-blocking LAN sweep on startup and every 60s (skips already-connected peers)
+                    if (tick % 4 == 0) {
+                        val mLock = try {
+                            val wm = appContext?.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
+                            wm?.createMulticastLock("vantablack_lan_scan")?.apply {
+                                setReferenceCounted(false)
+                                acquire()
+                            }
+                        } catch (_: Throwable) { null }
+                        try {
+                            GhostCore.scanLan(ptr)
+                        } catch (_: Throwable) {} finally {
+                            try { mLock?.release() } catch (_: Throwable) {}
+                        }
+                    }
+
+                    // 3. Sync with Cloudflare Worker tracker (non-blocking connectPeer skips already-connected peers)
                     val fp = try { GhostCore.getFingerprint(ptr) } catch (_: Throwable) { "" }
-                    val lanIp = getLocalIpAddress()
                     val selfEndpoint = if (lanIp.isNotEmpty() && lanIp != "127.0.0.1") "$lanIp:55225" else ""
                     val peers = fetchBootstrapPeers(activeNetwork, fp, lanIp)
                     for (peer in peers) {
@@ -312,7 +333,8 @@ class GhostVpnService : VpnService() {
                     } catch (_: Throwable) {}
                 } catch (_: Throwable) {}
 
-                // Sync and beacon every 15 seconds
+                tick++
+                // Keepalive & tracker sync every 15 seconds
                 for (i in 0 until 15) {
                     if (!running) break
                     try { Thread.sleep(1000) } catch (_: Throwable) { break }
@@ -643,7 +665,9 @@ class GhostVpnService : VpnService() {
                         }
                     } catch (_: Throwable) { null }
                     try {
-                        // 1. Run local Wi-Fi LAN discovery
+                        // 1. Run non-blocking local Wi-Fi LAN discovery with real Wi-Fi IP
+                        val lanIp = getLocalIpAddress()
+                        try { GhostCore.setLanIp(p, lanIp) } catch (_: Throwable) {}
                         val count = try {
                             GhostCore.scanLan(p)
                         } catch (_: Throwable) {

@@ -660,7 +660,7 @@ pub(crate) async fn run_node(
         our_offer_text.read().ok().map(|s| s.clone()),
     );
 
-    let scan_interval_secs = Arc::new(AtomicU32::new(3600)); // Default 1 hour
+    let scan_interval_secs = Arc::new(AtomicU32::new(60)); // Periodic LAN discovery sweep every 60s
     let scan_notify = Arc::new(tokio::sync::Notify::new());
 
     {
@@ -868,7 +868,7 @@ pub(crate) async fn run_node(
             let mut bootstrap_counter: u32 = 0;
             loop {
                 bootstrap_counter = bootstrap_counter.wrapping_add(1);
-                if bootstrap_counter.is_multiple_of(10) {
+                if bootstrap_counter.is_multiple_of(3) {
                     let nc2 = Arc::clone(&nc);
                     let addrs2 = Arc::clone(&addrs);
                     let pending2 = Arc::clone(&pending_hs);
@@ -903,6 +903,12 @@ pub(crate) async fn run_node(
                         }
                         let peers = http_bootstrap(port2, Some(&nc2.fingerprint())).await;
                         for addr in peers {
+                            let already_connected = addrs2
+                                .iter()
+                                .any(|e| *e.value() == addr || e.value().ip() == addr.ip());
+                            if already_connected {
+                                continue;
+                            }
                             initiate_handshake(&nc2, &nc2.socket, addr, &pending2).await;
                         }
                     });
@@ -1025,11 +1031,12 @@ pub(crate) async fn run_node(
                     if let Err(e) = beacon_sock.send_to(&beacon, mc_addr).await {
                         tracing::debug!("Beacon send error: {e}");
                     }
+                }
 
-                    let peer_fps: Vec<String> = addrs.iter().map(|e| e.key().clone()).collect();
-                    for dest_fp in peer_fps {
-                        send_pex(&nc, &nc.socket, &dest_fp, &addrs, &known_descriptors_tx).await;
-                    }
+                // Always gossip known peers via PEX regardless of UDP multicast beacon setting
+                let peer_fps: Vec<String> = addrs.iter().map(|e| e.key().clone()).collect();
+                for dest_fp in peer_fps {
+                    send_pex(&nc, &nc.socket, &dest_fp, &addrs, &known_descriptors_tx).await;
                 }
                 sleep(interval).await;
             }
@@ -1764,6 +1771,21 @@ pub(crate) async fn run_node(
                 }
                 let stale_fps = nat_wd.evict_stale_peers(std::time::Duration::from_secs(90));
                 for fp in stale_fps {
+                    let recently_active = nc_wd
+                        .sessions
+                        .get(&fp)
+                        .map(|s| {
+                            s.guard
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .last_activity
+                                .elapsed()
+                                < std::time::Duration::from_secs(120)
+                        })
+                        .unwrap_or(false);
+                    if recently_active {
+                        continue;
+                    }
                     nc_wd.sessions.remove(&fp);
                     let affected = fb_wd.evict_dead_peer(&fp);
                     tracing::info!(
@@ -2030,9 +2052,9 @@ pub(crate) async fn run_node(
         let kc_tunnels = Arc::clone(&exit_tunnels);
         tokio::spawn(async move {
             loop {
-                sleep(Duration::from_secs(60)).await;
-                let idle_timeout =
-                    Duration::from_secs(nc.keepalive_interval_secs.load(Ordering::Relaxed));
+                sleep(Duration::from_secs(15)).await;
+                let configured = nc.keepalive_interval_secs.load(Ordering::Relaxed);
+                let idle_timeout = Duration::from_secs(configured.clamp(10, 20));
                 for e in nc.sessions.iter() {
                     let idle = e
                         .guard

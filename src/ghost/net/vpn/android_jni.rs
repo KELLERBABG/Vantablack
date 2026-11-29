@@ -23,8 +23,9 @@ use super::tun::TunDevice;
 use super::VpnIngress;
 use crate::ghost::layers::l0_identity::GhostIdentity;
 use crate::ghost::layers::l1_kem::{
-    build_handshake_pdu, compute_session_hash, derive_hybrid_master_key, generate_kyber_keypair,
-    generate_x25519_keypair, parse_response_pdu, RESPONSE_BLOB_LEN,
+    build_handshake_pdu, build_response_pdu, compute_session_hash, derive_hybrid_master_key,
+    generate_kyber_keypair, generate_x25519_keypair, kyber_encapsulate, parse_handshake_pdu,
+    parse_response_pdu, DecapsulationKey512, HANDSHAKE_BLOB_LEN, RESPONSE_BLOB_LEN,
 };
 use crate::ghost::layers::l2_aead::{decrypt_in_place_with_context, NonceDirection};
 use crate::ghost::layers::l4_rs;
@@ -134,6 +135,39 @@ impl TunDevice for AndroidTun {
 
 const MAGIC: &[u8; 5] = crate::ghost::net::vpn::hub::VPN_PAYLOAD_MAGIC;
 const GHOST_BYE_MAGIC: &[u8] = crate::ghost::net::vpn::hub::GHOST_BYE_MAGIC;
+const GHOST_PEX_MAGIC: &[u8] = b"GHOST_PEX_____";
+const GHOST_KA_MAGIC: &[u8] = b"KA";
+
+fn control_frame(
+    key: &[u8; 32],
+    sh: [u8; 4],
+    epoch: u64,
+    ctr: u64,
+    dir: NonceDirection,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut framed = (payload.len() as u16).to_be_bytes().to_vec();
+    framed.extend_from_slice(payload);
+    if framed.len() % 2 != 0 {
+        framed.push(0);
+    }
+    let nonce = crate::ghost::layers::l2_aead::random_xnonce();
+    let _ =
+        crate::ghost::layers::l2_aead::xchacha_seal_in_place(key, &nonce, epoch, dir, &mut framed);
+    let tag: [u8; 16] = framed[framed.len() - 16..].try_into().unwrap();
+    let shard = frame_shard(&framed);
+    let meta = crate::ghost::net::GtfV2Header {
+        session_hash: sh,
+        counter: ctr,
+        shard_index: 0,
+        epoch,
+        nonce,
+        bulk: true,
+        flags: crate::ghost::net::FLAG_TUNNEL,
+        tail: [0u8; crate::ghost::net::JITTER_MAX],
+    };
+    crate::ghost::net::try_build_gtf_v2_frame(&meta, &shard, &tag).unwrap_or_default()
+}
 
 fn tunnel_frame(
     key: &[u8; 32],
@@ -214,6 +248,10 @@ fn receiver_open(
                                         return Some(payload[MAGIC.len()..].to_vec());
                                     } else if payload.starts_with(GHOST_BYE_MAGIC) {
                                         return Some(GHOST_BYE_MAGIC.to_vec());
+                                    } else if payload.starts_with(GHOST_PEX_MAGIC) {
+                                        return Some(payload.to_vec());
+                                    } else if payload == GHOST_KA_MAGIC {
+                                        return Some(GHOST_KA_MAGIC.to_vec());
                                     }
                                 }
                             }
@@ -269,11 +307,22 @@ fn receiver_open(
         Some(payload[MAGIC.len()..].to_vec())
     } else if payload.starts_with(GHOST_BYE_MAGIC) {
         Some(GHOST_BYE_MAGIC.to_vec())
+    } else if payload.starts_with(GHOST_PEX_MAGIC) {
+        Some(payload.to_vec())
+    } else if payload == GHOST_KA_MAGIC {
+        Some(GHOST_KA_MAGIC.to_vec())
     } else {
         alog!("receiver_open: bad magic prefix in decrypted payload");
         None
     }
 }
+
+pub type PendingAndroidHs = (
+    x25519_dalek::StaticSecret,
+    DecapsulationKey512,
+    std::time::Instant,
+);
+pub type RxHsShards = (Vec<Option<Vec<u8>>>, std::time::Instant);
 
 pub struct AndroidCore {
     pub state: Arc<ClientState>,
@@ -294,6 +343,9 @@ pub struct AndroidCore {
     pub tx_seq: AtomicU32,
     pub known_peers: Mutex<std::collections::HashMap<std::net::SocketAddr, ([u8; 32], [u8; 4])>>,
     pub bye_sent: AtomicBool,
+    pub lan_ip: Mutex<Option<std::net::Ipv4Addr>>,
+    pub pending_hs: Mutex<std::collections::HashMap<std::net::SocketAddr, PendingAndroidHs>>,
+    pub rx_hs_shards: Mutex<std::collections::HashMap<(std::net::SocketAddr, u32), RxHsShards>>,
 }
 
 impl AndroidCore {
@@ -668,6 +720,197 @@ fn perform_lan_discovery(
     discovered
 }
 
+const LAN_SWEEP_KEY_ADDR: std::net::SocketAddr = std::net::SocketAddr::V4(
+    std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0),
+);
+
+fn initiate_nonblocking_handshake(
+    core: &AndroidCore,
+    sock: &UdpSocket,
+    peer: std::net::SocketAddr,
+) -> bool {
+    let peer = canonicalize_addr(peer);
+    if let std::net::IpAddr::V4(v4) = peer.ip() {
+        if v4.is_loopback() || v4.is_unspecified() {
+            return false;
+        }
+        if *core.lan_ip.lock() == Some(v4) {
+            return false;
+        }
+    }
+    let healthy = is_tunnel_healthy(core);
+    if core.hub_addr == Some(peer) && healthy {
+        return false;
+    }
+    if core
+        .known_peers
+        .lock()
+        .keys()
+        .any(|k| *k == peer || k.ip() == peer.ip())
+        && healthy
+    {
+        return false;
+    }
+    {
+        let mut ph = core.pending_hs.lock();
+        ph.retain(|k, (_, _, ts)| {
+            *k == LAN_SWEEP_KEY_ADDR || ts.elapsed() < Duration::from_secs(20)
+        });
+        if let Some((_, _, ts)) = ph.get(&peer) {
+            if ts.elapsed() < Duration::from_secs(4) {
+                return false;
+            }
+        }
+        let xs = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+        let xp = x25519_dalek::PublicKey::from(&xs);
+        let (kp, ks) = generate_kyber_keypair();
+        let pdu = build_handshake_pdu(
+            &core.identity.public_key_bytes(),
+            |d| core.identity.sign(d).to_bytes(),
+            &xp,
+            &kp,
+        );
+        let mut c = pdu;
+        let raw = l4_rs::encode(&mut c);
+        let tag = [0u8; 16];
+        ph.insert(peer, (xs, ks, std::time::Instant::now()));
+        drop(ph);
+        for i in 0..3 {
+            let framed = frame_shard(&raw[i]);
+            let gtf = build_gtf_frame([0, 0, 0, 0], 0, i as u8, &framed, &tag, false);
+            let _ = sock.send_to(&gtf, peer);
+        }
+    }
+    true
+}
+
+fn send_lan_sweep_nonblocking(core: &AndroidCore, sock: &UdpSocket) -> usize {
+    let (mut subnets, mut local_ips) = detect_local_lan_subnets();
+    if let Some(v4) = *core.lan_ip.lock() {
+        local_ips.insert(v4);
+        let oct = v4.octets();
+        let is_tun = oct[0] == 10 && oct[1] == 66 && oct[2] == 0;
+        if !v4.is_loopback() && !is_tun {
+            let sn = [oct[0], oct[1], oct[2]];
+            if !subnets.contains(&sn) {
+                subnets.insert(0, sn);
+            }
+        }
+    }
+    alog!(
+        "send_lan_sweep_nonblocking: subnets={:?}, local_ips={:?}",
+        subnets,
+        local_ips
+    );
+
+    let mut broadcast_targets: Vec<std::net::SocketAddr> = vec![
+        "255.255.255.255:55225".parse().unwrap(),
+        "255.255.255.255:2270".parse().unwrap(),
+    ];
+    for sn in &subnets {
+        if let Ok(sa) = format!("{}.{}.{}.255:55225", sn[0], sn[1], sn[2]).parse() {
+            broadcast_targets.push(sa);
+        }
+        if let Ok(sa) = format!("{}.{}.{}.255:2270", sn[0], sn[1], sn[2]).parse() {
+            broadcast_targets.push(sa);
+        }
+    }
+
+    let pk_bytes = core.identity.public_key_bytes();
+    let mut beacon_buf = vec![0u8; 112];
+    beacon_buf[0..16].copy_from_slice(b"GHOST_BEACON_V1\0");
+    beacon_buf[16..48].copy_from_slice(&pk_bytes);
+    let sig_bytes = core.identity.sign(&beacon_buf[16..48]).to_bytes();
+    beacon_buf[48..112].copy_from_slice(&sig_bytes);
+    for target in &broadcast_targets {
+        let _ = sock.send_to(&beacon_buf, *target);
+    }
+
+    if subnets.is_empty() {
+        return 0;
+    }
+
+    let xs = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+    let xp = x25519_dalek::PublicKey::from(&xs);
+    let (kp, ks) = generate_kyber_keypair();
+    let pdu = build_handshake_pdu(
+        &core.identity.public_key_bytes(),
+        |d| core.identity.sign(d).to_bytes(),
+        &xp,
+        &kp,
+    );
+    let mut c = pdu;
+    let raw = l4_rs::encode(&mut c);
+    let tag = [0u8; 16];
+    core.pending_hs
+        .lock()
+        .insert(LAN_SWEEP_KEY_ADDR, (xs, ks, std::time::Instant::now()));
+
+    let known_ips: std::collections::HashSet<std::net::IpAddr> = {
+        let mut s: std::collections::HashSet<std::net::IpAddr> =
+            core.known_peers.lock().keys().map(|a| a.ip()).collect();
+        if let Some(h) = core.hub_addr {
+            s.insert(h.ip());
+        }
+        s
+    };
+
+    let mut probed = 0usize;
+    for sn in &subnets {
+        for host in 1..=254u8 {
+            let target_ip = std::net::Ipv4Addr::new(sn[0], sn[1], sn[2], host);
+            if local_ips.contains(&target_ip)
+                || known_ips.contains(&std::net::IpAddr::V4(target_ip))
+            {
+                continue;
+            }
+            if host % 16 == 0 {
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            let target_sa = std::net::SocketAddr::new(std::net::IpAddr::V4(target_ip), 55225);
+            for i in 0..3 {
+                let framed = frame_shard(&raw[i]);
+                let gtf = build_gtf_frame([0, 0, 0, 0], 0, i as u8, &framed, &tag, false);
+                let _ = sock.send_to(&gtf, target_sa);
+            }
+            probed += 1;
+        }
+    }
+    probed
+}
+
+fn handle_pex_payload(core: &AndroidCore, sock: &UdpSocket, payload: &[u8]) {
+    let Some(body) = payload.strip_prefix(GHOST_PEX_MAGIC) else {
+        return;
+    };
+    if body.is_empty() {
+        return;
+    }
+    let count = body[0] as usize;
+    let mut pos = 1usize;
+    for _ in 0..count {
+        if pos + 16 > body.len() {
+            break;
+        }
+        pos += 16; // skip 16-byte fp
+        let nul = body[pos..].iter().position(|&b| b == 0);
+        let addr_end = pos + nul.unwrap_or(body.len() - pos);
+        if addr_end > body.len() {
+            break;
+        }
+        let addr_str = String::from_utf8_lossy(&body[pos..addr_end]);
+        pos = addr_end + 1;
+        if let Ok(addr) = addr_str.parse::<std::net::SocketAddr>() {
+            if initiate_nonblocking_handshake(core, sock, addr) {
+                alog!(
+                    "PEX: learned new peer {:?} — initiated non-blocking handshake",
+                    addr
+                );
+            }
+        }
+    }
+}
+
 pub fn pump_once(core: &mut AndroidCore, buf: &mut [u8]) {
     let Some(tun) = core.tun.as_mut() else {
         std::thread::sleep(Duration::from_millis(50));
@@ -789,7 +1032,7 @@ fn is_tunnel_healthy(core: &AndroidCore) -> bool {
 }
 
 pub fn drain_once(core: &mut AndroidCore, buf: &mut [u8]) -> bool {
-    let Some(sock) = core.sock.as_ref() else {
+    let Some(sock) = core.sock.as_ref().cloned() else {
         std::thread::sleep(Duration::from_millis(50));
         return false;
     };
@@ -810,45 +1053,178 @@ pub fn drain_once(core: &mut AndroidCore, buf: &mut [u8]) -> bool {
     }
     let ctr = crate::ghost::net::parse_packet_counter_u64(&buf[..n]) as u32;
 
-    if ctr == 0 {
-        let is_current_hub = core
-            .hub_addr
-            .map(|h| src == h || src.ip() == h.ip())
-            .unwrap_or(false);
-        let has_hub_session = core.hub_addr.is_some() && core.session_key.lock().is_some();
-        let healthy = is_tunnel_healthy(core);
-
-        if is_current_hub && healthy {
-            return false;
-        }
-
-        if has_hub_session && !is_current_hub {
-            if !core.known_peers.lock().contains_key(&src) {
-                if let Some((key, sh)) = perform_handshake(sock, src, &core.identity) {
-                    core.known_peers.lock().insert(src, (key, sh));
-                    alog!(
-                        "drain_once: established P2P session with peer {:?} (hub remains {:?})",
-                        src,
-                        core.hub_addr
-                    );
-                }
-            }
-            return false;
-        }
-
-        if !has_hub_session || !healthy || is_current_hub {
-            if let Some((key, sh)) = perform_handshake(sock, src, &core.identity) {
-                core.known_peers.lock().insert(src, (key, sh));
-                if core.hub_addr.is_none() || is_current_hub || !healthy {
-                    core.hub_addr = Some(src);
-                    core.state.rotate_epoch();
-                    core.state.set_key(key);
-                    core.state.note_inbound();
-                    core.install_session(key, sh);
-                    alog!(
-                        "drain_once: peer handshake established new session with hub {:?}",
-                        src
-                    );
+    if ctr == 0 || ctr == 1 {
+        let si = buf[OFFSET_SHARD_INDEX] as usize;
+        if si < 3 {
+            let is_bulk = buf[OFFSET_FLAGS] & 0x01 != 0;
+            let pe = if is_bulk {
+                BULK_OFFSET_AUTH_TAG_START.min(n)
+            } else {
+                OFFSET_AUTH_TAG_START.min(n)
+            };
+            let ps = if is_bulk {
+                BULK_OFFSET_PAYLOAD_START
+            } else {
+                OFFSET_PAYLOAD_START
+            };
+            if pe > ps {
+                if let Some(sd) = unframe(&buf[ps..pe]) {
+                    let reconstructed = {
+                        let mut map = core.rx_hs_shards.lock();
+                        map.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(10));
+                        let entry = map
+                            .entry((src, ctr))
+                            .or_insert_with(|| (vec![None; 3], std::time::Instant::now()));
+                        entry.0[si] = Some(sd);
+                        entry.1 = std::time::Instant::now();
+                        if entry.0.iter().filter(|s| s.is_some()).count() >= 2 {
+                            map.remove(&(src, ctr)).map(|(shards, _)| shards)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(mut shards) = reconstructed {
+                        let m = shards
+                            .iter()
+                            .filter_map(|x| x.as_ref().map(|v| v.len()))
+                            .max()
+                            .unwrap_or(0);
+                        for v in shards.iter_mut().flatten() {
+                            while v.len() < m {
+                                v.push(0);
+                            }
+                        }
+                        let mut w: Vec<_> = (0..3)
+                            .map(|i| shards.get(i).and_then(|x| x.clone()))
+                            .collect();
+                        if l4_rs::reconstruct(&mut w).is_ok() {
+                            if let (Some(a), Some(b)) = (w[0].as_ref(), w[1].as_ref()) {
+                                let mut blob = [a.as_slice(), b.as_slice()].concat();
+                                if ctr == 0
+                                    && blob.len() >= HANDSHAKE_BLOB_LEN
+                                    && blob.starts_with(b"GHOST_HANDSHAKE_")
+                                {
+                                    blob.truncate(HANDSHAKE_BLOB_LEN);
+                                    if let Some(hs) = parse_handshake_pdu(&blob) {
+                                        if let Ok((ky_ct, ky_ss)) = kyber_encapsulate(&hs.kyber_pub)
+                                        {
+                                            let (r_xs, r_xp) = generate_x25519_keypair();
+                                            let x_ss = r_xs
+                                                .diffie_hellman(&PublicKey::from(hs.x25519_pub));
+                                            let key = derive_hybrid_master_key(
+                                                x_ss.as_bytes(),
+                                                ky_ss.as_slice(),
+                                            );
+                                            let sh = compute_session_hash(&key);
+                                            let mut resp_pdu = build_response_pdu(
+                                                &core.identity.public_key_bytes(),
+                                                |d| core.identity.sign(d).to_bytes(),
+                                                r_xp.as_bytes(),
+                                                &ky_ct,
+                                            );
+                                            let raw_resp = l4_rs::encode(&mut resp_pdu);
+                                            let tag = [0u8; 16];
+                                            for i in 0..3 {
+                                                let framed = frame_shard(&raw_resp[i]);
+                                                let gtf = build_gtf_frame(
+                                                    [0, 0, 0, 0],
+                                                    1,
+                                                    i as u8,
+                                                    &framed,
+                                                    &tag,
+                                                    false,
+                                                );
+                                                let _ = sock.send_to(&gtf, src);
+                                            }
+                                            core.known_peers.lock().insert(src, (key, sh));
+                                            let is_current_hub = core
+                                                .hub_addr
+                                                .map(|h| src == h || src.ip() == h.ip())
+                                                .unwrap_or(false);
+                                            if core.hub_addr.is_none()
+                                                || core.session_key.lock().is_none()
+                                                || !is_tunnel_healthy(core)
+                                                || is_current_hub
+                                            {
+                                                core.hub_addr = Some(src);
+                                                core.state.rotate_epoch();
+                                                core.state.set_key(key);
+                                                core.state.note_inbound();
+                                                core.install_session(key, sh);
+                                            }
+                                            alog!(
+                                                "drain_once: responded to incoming handshake from {:?} (total peers={})",
+                                                src,
+                                                core.known_peers.lock().len()
+                                            );
+                                        }
+                                    }
+                                } else if ctr == 1
+                                    && blob.len() >= RESPONSE_BLOB_LEN
+                                    && blob.starts_with(b"GHOST_RESPONSE__")
+                                {
+                                    blob.truncate(RESPONSE_BLOB_LEN);
+                                    if let Some(resp) = parse_response_pdu(&blob) {
+                                        let derived = {
+                                            let mut ph = core.pending_hs.lock();
+                                            if let Some((xs, ks, _)) = ph.remove(&src) {
+                                                let ct =
+                                                    Ciphertext::<MlKem512>::from(resp.kyber_ct);
+                                                let ky_ss = ks.decapsulate(&ct);
+                                                let x_ss = xs.diffie_hellman(&PublicKey::from(
+                                                    resp.x25519_pub,
+                                                ));
+                                                let key = derive_hybrid_master_key(
+                                                    x_ss.as_bytes(),
+                                                    ky_ss.as_slice(),
+                                                );
+                                                Some((key, compute_session_hash(&key)))
+                                            } else if let Some((xs, ks, _)) =
+                                                ph.get(&LAN_SWEEP_KEY_ADDR)
+                                            {
+                                                let ct =
+                                                    Ciphertext::<MlKem512>::from(resp.kyber_ct);
+                                                let ky_ss = ks.decapsulate(&ct);
+                                                let x_ss = xs.diffie_hellman(&PublicKey::from(
+                                                    resp.x25519_pub,
+                                                ));
+                                                let key = derive_hybrid_master_key(
+                                                    x_ss.as_bytes(),
+                                                    ky_ss.as_slice(),
+                                                );
+                                                Some((key, compute_session_hash(&key)))
+                                            } else {
+                                                None
+                                            }
+                                        };
+                                        if let Some((key, sh)) = derived {
+                                            core.known_peers.lock().insert(src, (key, sh));
+                                            let is_current_hub = core
+                                                .hub_addr
+                                                .map(|h| src == h || src.ip() == h.ip())
+                                                .unwrap_or(false);
+                                            if core.hub_addr.is_none()
+                                                || core.session_key.lock().is_none()
+                                                || !is_tunnel_healthy(core)
+                                                || is_current_hub
+                                            {
+                                                core.hub_addr = Some(src);
+                                                core.state.rotate_epoch();
+                                                core.state.set_key(key);
+                                                core.state.note_inbound();
+                                                core.install_session(key, sh);
+                                            }
+                                            alog!(
+                                                "drain_once: completed handshake with {:?} (total peers={})",
+                                                src,
+                                                core.known_peers.lock().len()
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -892,6 +1268,15 @@ pub fn drain_once(core: &mut AndroidCore, buf: &mut [u8]) -> bool {
             if flags & 0x02 != 0 {
                 match receiver_open(&buf[..n], n, &core.ratchet, &session_key, session_hash, ctr) {
                     Some(wire) => {
+                        if wire.starts_with(GHOST_PEX_MAGIC) {
+                            core.state.note_inbound();
+                            handle_pex_payload(core, &sock, &wire);
+                            return false;
+                        }
+                        if wire == GHOST_KA_MAGIC {
+                            core.state.note_inbound();
+                            return false;
+                        }
                         if wire.starts_with(GHOST_BYE_MAGIC) {
                             let next_peer = {
                                 let mut kp = core.known_peers.lock();
@@ -1027,6 +1412,9 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_init(
         tx_seq: AtomicU32::new(0),
         known_peers: Mutex::new(std::collections::HashMap::new()),
         bye_sent: AtomicBool::new(false),
+        lan_ip: Mutex::new(None),
+        pending_hs: Mutex::new(std::collections::HashMap::new()),
+        rx_hs_shards: Mutex::new(std::collections::HashMap::new()),
     });
     Box::into_raw(core) as jlong
 }
@@ -1317,51 +1705,94 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_getPeersCount(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_dev_globalghost_net_GhostCore_setLanIp(
+    mut env: JNIEnv,
+    _class: JClass,
+    ptr: jlong,
+    lan_ip: JString,
+) {
+    let Some(core) = (unsafe { (ptr as *const AndroidCore).as_ref() }) else {
+        return;
+    };
+    let Ok(s) = env.get_string(&lan_ip) else {
+        return;
+    };
+    let raw: String = s.into();
+    if let Ok(v4) = raw.trim().parse::<std::net::Ipv4Addr>() {
+        if !v4.is_loopback() && !v4.is_unspecified() {
+            *core.lan_ip.lock() = Some(v4);
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_globalghost_net_GhostCore_sendKeepalives(
+    _env: JNIEnv,
+    _class: JClass,
+    ptr: jlong,
+) {
+    let Some(core) = (unsafe { (ptr as *const AndroidCore).as_ref() }) else {
+        return;
+    };
+    let Some(sock) = core.sock.as_ref() else {
+        return;
+    };
+    let mut targets: Vec<(std::net::SocketAddr, [u8; 32], [u8; 4])> = core
+        .known_peers
+        .lock()
+        .iter()
+        .map(|(&addr, &(k, sh))| (addr, k, sh))
+        .collect();
+    if let (Some(hub), Some(k)) = (core.hub_addr, *core.session_key.lock()) {
+        let sh = *core.session_hash.lock();
+        if !targets.iter().any(|(a, _, _)| *a == hub) {
+            targets.push((hub, k, sh));
+        }
+    }
+    for (peer, key, sh) in targets {
+        let is_hub = core.hub_addr == Some(peer);
+        let (epoch, ctr, seal_key) = if is_hub {
+            let mut rg = core.ratchet.lock();
+            if let Some(r) = rg.as_mut() {
+                let (c, k) = r.advance_seal(NonceDirection::InitiatorToResponder);
+                (r.epoch(), c, k)
+            } else {
+                (0, core.tx_seq.fetch_add(1, Ordering::Relaxed) as u64, key)
+            }
+        } else {
+            (0, core.tx_seq.fetch_add(1, Ordering::Relaxed) as u64, key)
+        };
+        let frame = control_frame(
+            &seal_key,
+            sh,
+            epoch,
+            ctr,
+            NonceDirection::InitiatorToResponder,
+            GHOST_KA_MAGIC,
+        );
+        let _ = sock.send_to(&frame, peer);
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_dev_globalghost_net_GhostCore_scanLan(
     _env: JNIEnv,
     _class: JClass,
     ptr: jlong,
 ) -> jint {
-    let Some(core) = (unsafe { (ptr as *mut AndroidCore).as_mut() }) else {
+    let Some(core) = (unsafe { (ptr as *const AndroidCore).as_ref() }) else {
         return 0;
     };
     let Some(sock) = core.sock.as_ref() else {
         return 0;
     };
-    if core.session_key.lock().is_none() {
+    if core.session_key.lock().is_none() || !is_tunnel_healthy(core) {
         if let Some(hub) = core.hub_addr {
-            if let Some((key, sh)) = perform_handshake(sock, hub, &core.identity) {
-                core.known_peers.lock().insert(hub, (key, sh));
-                core.state.rotate_epoch();
-                core.state.set_key(key);
-                core.state.note_inbound();
-                core.install_session(key, sh);
-                alog!(
-                    "scanLan: re-established session with designated hub {:?}",
-                    hub
-                );
-            }
+            initiate_nonblocking_handshake(core, sock, hub);
         }
     }
-    let found = perform_lan_discovery(sock, &core.identity);
-    let count = found.len();
-    for (peer, key, sh) in found {
-        core.known_peers.lock().insert(peer, (key, sh));
-        if core.hub_addr.is_none() || core.session_key.lock().is_none() {
-            core.hub_addr = Some(peer);
-            core.state.rotate_epoch();
-            core.state.set_key(key);
-            core.state.note_inbound();
-            core.install_session(key, sh);
-            alog!("scanLan: adopted hub peer {:?}", peer);
-        }
-    }
-    let total = core.known_peers.lock().len();
-    if total > 0 {
-        total as jint
-    } else {
-        count as jint
-    }
+    let _probed = send_lan_sweep_nonblocking(core, sock);
+    core.known_peers.lock().len() as jint
 }
 
 #[no_mangle]
@@ -1371,7 +1802,7 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_connectPeer(
     ptr: jlong,
     peer_addr: JString,
 ) -> jboolean {
-    let Some(core) = (unsafe { (ptr as *mut AndroidCore).as_mut() }) else {
+    let Some(core) = (unsafe { (ptr as *const AndroidCore).as_ref() }) else {
         return 0;
     };
     let Some(sock) = core.sock.as_ref() else {
@@ -1384,34 +1815,9 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_connectPeer(
     let Ok(peer) = addr_str.parse::<std::net::SocketAddr>() else {
         return 0;
     };
-    let peer = canonicalize_addr(peer);
-    let (_, local_ips) = detect_local_lan_subnets();
-    if let std::net::IpAddr::V4(v4) = peer.ip() {
-        if local_ips.contains(&v4) || v4.is_loopback() {
-            return 0;
-        }
-    }
-    let healthy = is_tunnel_healthy(core);
-    if core.hub_addr == Some(peer) && healthy {
-        return 1;
-    }
-    if core.known_peers.lock().contains_key(&peer) && healthy {
-        return 1;
-    }
-    if let Some((key, sh)) = perform_handshake(sock, peer, &core.identity) {
-        core.known_peers.lock().insert(peer, (key, sh));
-        if core.hub_addr.is_none() || core.session_key.lock().is_none() {
-            core.hub_addr = Some(peer);
-            core.state.rotate_epoch();
-            core.state.set_key(key);
-            core.state.note_inbound();
-            core.install_session(key, sh);
-            alog!("connectPeer: connected and adopted hub {:?}", peer);
-        }
-        tracing::info!(peer = %peer, "Connected to bootstrap peer");
+    if initiate_nonblocking_handshake(core, sock, peer) {
         1
     } else {
-        tracing::debug!(peer = %peer, "Handshake to bootstrap peer failed");
         0
     }
 }

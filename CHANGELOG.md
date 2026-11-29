@@ -11,6 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.8.5] — 2026-11-29
+
+- **Mesh Convergence, Phone-to-Phone Pairing & 5G Stability Fixes (`src/daemon/`, `src/ghost/net/mesh.rs`, `src/ghost/net/vpn/android_jni.rs`, `android/app/`):**
+  - **Eliminated 90s PC session drops:** Added `NatHolePuncher::touch_peer()` on every authenticated packet in `peer_loop.rs`, guarded `evict_stale_peers(90s)` against evicting recently active sessions, and shortened PC keepalive cadence (`15s` tick / `20s` idle threshold) to keep 5G CGNAT UDP pinholes open.
+  - **Full transitive mesh convergence:** Moved `send_pex()` outside `if beacon_enabled` on PC, merged live Cloudflare tracker peers with Tier-1 cached peers in `http_bootstrap()` (instead of returning early once 1 peer was cached), shortened periodic LAN sweep to `60s`, and added `GHOST_PEX_MAGIC` handling to Android so phones learn all transitive mesh peers from PCs.
+  - **Fixed Android socket-theft drops & empty LAN subnet bug:** Eliminated blocking `sock.recv_from()` from `scanLan`/`connectPeer` (making `drainThread` the single reader of `core.sock` and skipping already-connected peers so active PC sessions are never reset), passed real `wlan0` IPv4 from Kotlin (`GhostCore.setLanIp`) to bypass `tun0` (`10.66.0.x`) subnet masking, implemented responder-side `ctr == 0 -> GHOST_RESPONSE__ (ctr == 1)` handshakes in `android_jni.rs` for native Phone ↔ Phone pairing, and added 15s encrypted `GhostCore.sendKeepalives()` for 5G stability.
+
+---
+
 ## [3.8.4] — 2026-11-28
 
 - **Desktop & Android UX Overhaul (`assets/wan_dashboard.html`, `android/app/`):**

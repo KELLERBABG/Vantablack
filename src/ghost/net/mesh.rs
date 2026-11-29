@@ -302,6 +302,12 @@ impl Default for NatHolePuncher {
 }
 
 impl NatHolePuncher {
+    pub fn touch_peer(&self, fingerprint: &str) {
+        if let Some(mut entry) = self.peers.get_mut(fingerprint) {
+            entry.last_keepalive = Instant::now();
+        }
+    }
+
     pub fn evict_stale_peers(&self, max_idle: Duration) -> Vec<String> {
         let stale: Vec<String> = self
             .peers

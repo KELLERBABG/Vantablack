@@ -1,5 +1,7 @@
-# Vantablack v3.8.4 — Desktop & Android UX Overhaul, Unified Vantablack QR & Plain-English X-Ray
+# Vantablack v3.8.5 — Full Mesh Convergence, Phone-to-Phone Handshakes & 5G Keepalive Stability
 
-Vantablack **v3.8.4** brings a major usability and visual polish pass across both Desktop and Android: **Continuum & X-Ray** now explains all 9 security checks in plain language alongside a 3-column observer view and `ProVerif 2.05` proof summary; **Settings** removes jargon and fixes dropdown polling glitches; **Android** introduces a 4-tab navigation layout, phone-to-phone LAN discovery (`MulticastLock` + JNI `exportInvite`), dynamic version syncing from `Cargo.toml`, and a unified **Connected Liquid Tracks + Stealth-Visor Ghost** QR code renderer matching PC.
+Vantablack **v3.8.5** fixes asymmetric/partial mesh peer lists and frequent connection drops across PC, Wi-Fi phones, and 5G cellular devices:
+- **Zero spurious drops:** PC no longer evicts active LAN/Android sessions every 90s, and both PC and Android now send 15–20s encrypted keepalives to keep 5G CGNAT UDP pinholes alive.
+- **Full mesh convergence:** PCs always gossip peers via PEX and merge live Cloudflare tracker peers with cached peers; Android now processes PEX peer lists, responds natively to incoming handshakes (enabling Phone ↔ Phone pairing), passes its real Wi-Fi subnet past `tun0`, and runs non-blocking LAN discovery without stealing VPN packets or resetting live sessions.
 
 For full release notes and version-by-version changes, see the [**Detailed Update Logs**](https://vantablack.kellersystems.dev/docs#changelog).
