@@ -1,0 +1,10 @@
+name = "red-star-512e"
+main = "worker.js"
+compatibility_date = "2024-11-01"
+
+[observability]
+enabled = false
+
+[[kv_namespaces]]
+binding = "PEERS_KV"
+id = "e52bfc5337c54d0c8605ac0c381df7e6"

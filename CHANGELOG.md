@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.8.9] — 2026-11-29
+
+- **Zero-Config WAN Rendezvous & STUN Port Advertisement (`src/daemon/discovery.rs`, `deploy/worker-bootstrap/`):**
+  - Added KV-backed Cloudflare bootstrap worker (`deploy/worker-bootstrap/worker.js`, `wrangler.toml`) returning `lan` endpoints for same-NAT peers and `pub` endpoints for cross-NAT / 5G peers with 180s TTL and zero observability logging.
+  - Updated `http_bootstrap()` in `src/daemon/discovery.rs` to advertise the STUN-mapped external port (`wan_telemetry_snapshot().public_addr.port()`) in `?port=` while keeping the local `mesh_port` in `&lan=`, so 5G peers target the exact open Cone-NAT pinhole on home routers.
+
+---
+
 ## [3.8.8] — 2026-11-29
 
 - **Fixed PC Daemon `DashMap` Deadlock (`src/daemon/node.rs`):**
