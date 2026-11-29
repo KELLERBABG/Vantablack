@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.8.7] — 2026-11-29
+
+- **Android QR / Invite Link Pairing Fix (`src/ghost/net/vpn/android_jni.rs`, `android/app/src/main/kotlin/dev/globalghost/net/MainActivity.kt`):**
+  - Fixed `GhostCore.importInvite` ignoring `ptr` and never initiating a handshake after parsing a scanned `vb://` or `vb-net://` QR code.
+  - `importInvite` now immediately initiates non-blocking handshakes to both the peer's public WAN endpoint and any LAN endpoints, and stores them in `AndroidCore.pinned_peers` so reconnects and 5G handovers automatically retry them.
+
+---
+
 ## [3.8.6] — 2026-11-29
 
 - **5G Handover Failover, Android Bootstrap Tracker & Keepalive Ack (`android/app/`, `src/ghost/net/vpn/android_jni.rs`, `src/daemon/peer_loop.rs`):**

@@ -346,6 +346,7 @@ pub struct AndroidCore {
     pub known_peers: Mutex<std::collections::HashMap<std::net::SocketAddr, ([u8; 32], [u8; 4])>>,
     pub bye_sent: AtomicBool,
     pub lan_ip: Mutex<Option<std::net::Ipv4Addr>>,
+    pub pinned_peers: Mutex<Vec<std::net::SocketAddr>>,
     pub pending_hs: Mutex<std::collections::HashMap<std::net::SocketAddr, PendingAndroidHs>>,
     pub rx_hs_shards: Mutex<std::collections::HashMap<(std::net::SocketAddr, u32), RxHsShards>>,
 }
@@ -1415,6 +1416,7 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_init(
         known_peers: Mutex::new(std::collections::HashMap::new()),
         bye_sent: AtomicBool::new(false),
         lan_ip: Mutex::new(None),
+        pinned_peers: Mutex::new(Vec::new()),
         pending_hs: Mutex::new(std::collections::HashMap::new()),
         rx_hs_shards: Mutex::new(std::collections::HashMap::new()),
     });
@@ -1796,6 +1798,10 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_scanLan(
             initiate_nonblocking_handshake(core, sock, hub);
         }
     }
+    let pinned: Vec<std::net::SocketAddr> = core.pinned_peers.lock().clone();
+    for peer in pinned {
+        initiate_nonblocking_handshake(core, sock, peer);
+    }
     let _probed = send_lan_sweep_nonblocking(core, sock);
     core.known_peers.lock().len() as jint
 }
@@ -2001,7 +2007,7 @@ static LAST_RTT_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 pub extern "system" fn Java_dev_globalghost_net_GhostCore_importInvite(
     mut env: JNIEnv,
     _class: JClass,
-    _ptr: jlong,
+    ptr: jlong,
     invite: jni::objects::JString,
 ) -> jni::sys::jstring {
     let raw: String = match env.get_string(&invite) {
@@ -2014,17 +2020,22 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_importInvite(
         }
     };
     let trimmed = raw.trim();
+    let mut targets: Vec<std::net::SocketAddr> = Vec::new();
     let res = if trimmed.starts_with("vb-net://") {
         match crate::ghost::net::discovery::NetworkInvite::from_uri(trimmed) {
             Some(inv) => {
                 if let Some(url) = inv.rendezvous_url.as_ref() {
                     *RENDEZVOUS_URL.lock() = url.clone();
                 }
-                let ep = inv
-                    .bootstrap_peer
-                    .as_ref()
-                    .map(|p| p.endpoint.to_string())
-                    .unwrap_or_default();
+                if let Some(p) = inv.bootstrap_peer.as_ref() {
+                    targets.push(p.endpoint);
+                    for lan in &p.lan_endpoints {
+                        if !targets.contains(lan) {
+                            targets.push(*lan);
+                        }
+                    }
+                }
+                let ep = targets.first().map(|a| a.to_string()).unwrap_or_default();
                 format!("ok:{ep}")
             }
             None => "err:invalid network invite".to_string(),
@@ -2032,6 +2043,12 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_importInvite(
     } else if trimmed.starts_with("vb://") {
         match crate::ghost::net::discovery::PeerDescriptorV2::from_uri(trimmed) {
             Some(desc) => {
+                targets.push(desc.endpoint);
+                for lan in &desc.lan_endpoints {
+                    if !targets.contains(lan) {
+                        targets.push(*lan);
+                    }
+                }
                 let ep = desc.endpoint.to_string();
                 format!("ok:{ep}")
             }
@@ -2040,6 +2057,28 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_importInvite(
     } else {
         "err:unsupported invite scheme".to_string()
     };
+
+    if !targets.is_empty() {
+        if let Some(core) = unsafe { (ptr as *const AndroidCore).as_ref() } {
+            {
+                let mut pinned = core.pinned_peers.lock();
+                for &t in &targets {
+                    let c = canonicalize_addr(t);
+                    if !pinned.contains(&c) {
+                        pinned.push(c);
+                    }
+                }
+            }
+            if let Some(sock) = core.sock.as_ref() {
+                for t in targets {
+                    if initiate_nonblocking_handshake(core, sock, t) {
+                        alog!("importInvite: initiated handshake to {:?}", t);
+                    }
+                }
+            }
+        }
+    }
+
     env.new_string(res)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())

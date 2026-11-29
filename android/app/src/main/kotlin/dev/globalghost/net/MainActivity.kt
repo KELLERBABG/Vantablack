@@ -2194,9 +2194,13 @@ class MainActivity : Activity() {
                 val endpoint = res.removePrefix("ok:")
                 if (endpoint.isNotEmpty()) {
                     editRemoteAddr.setText(endpoint)
+                    Thread {
+                        try { GhostCore.connectPeer(p, endpoint) } catch (_: Throwable) {}
+                    }.start()
                 }
-                Toast.makeText(this, "Device linked ($endpoint)", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Connecting to $endpoint...", Toast.LENGTH_SHORT).show()
                 updateStatus()
+                handler.postDelayed({ updateStatus() }, 1500)
             } else {
                 Toast.makeText(this, "Invite error: ${res.removePrefix("err:")}", Toast.LENGTH_LONG).show()
             }
