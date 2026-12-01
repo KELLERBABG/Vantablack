@@ -9,7 +9,7 @@ add a property the rest of the stack does not by itself provide.
 This file is the honest description of what the two anchors actually are in v0.8.11,
 where the vendored third-party code comes from, and what that means for an operator or
 a reviewer. It exists so the prose in `src/ghost/layers/l10_qel.rs`, `docs/SPECIFICATIONS.md`
-and `docs/DORMANT_MODULES.md` can point here rather than duplicate the same caveats.
+and `DEV/DORMANT_MODULES.md` can point here rather than duplicate the same caveats.
 
 ---
 
@@ -154,5 +154,5 @@ datagram, and the AEAD rejects anything not sealed to us.
 - For the ETSI backend and its environment variables, read `src/ghost/layers/l10_qel_etsi.rs`.
 - For the skybridge's threading model, virtual carrier, and telemetry, read `src/ghost/net/sdr_bridge.rs`.
 - For the honest state of the two ProVerif models (which do *not* cover either anchor), read `formal/README.md`.
-- For the planned upgrades that touch these anchors, read `docs/future_upgrades.md`.
-- For the descriptive docs that should stay descriptive of what *is*, read `README.md`, `docs/SPECIFICATIONS.md`, `docs/OPERATOR_GUIDE.md` and `formal/README.md`. When one of the "not landed" items in `docs/future_upgrades.md` §1 becomes real, move its facts out of `future_upgrades.md` and into the descriptive doc that owns that subject, and leave a one-line note behind.
+- For the anchors' own upgrade boundary, read §1–§5 above: the simulated backends are a property to know, not a task to schedule.
+- For the descriptive docs that should stay descriptive of what *is*, read `README.md`, `docs/SPECIFICATIONS.md`, `docs/OPERATOR_GUIDE.md` and `formal/README.md`. When an item recorded here as "not landed" becomes real, move its facts into the descriptive doc that owns that subject and leave a one-line note behind.

@@ -1,5 +1,5 @@
 //! Dedicated integration tests for the seven Tier 1 modules wired by
-//! `docs/DORMANT_MODULES.md` (`cargo test --features research --test research_tier1`).
+//! `DEV/DORMANT_MODULES.md` (`cargo test --features research --test research_tier1`).
 //!
 //! Each test pins the property the daemon relies on. The daemon-side composition
 //! itself (vault sealing, braid gossip, voucher admission, path probes) is covered

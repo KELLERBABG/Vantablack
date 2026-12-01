@@ -1,6 +1,6 @@
 @echo off
 title Vantablack - Install to Android Phone
-cd /d "%~dp0"
+cd /d "%~dp0.."
 cls
 echo ======================================================================
 echo           VANTABLACK - Automated Phone Setup & Install

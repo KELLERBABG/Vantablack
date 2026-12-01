@@ -1,6 +1,6 @@
 # Inventions & Proofs — What Could Be
 
-> Eleven mathematical and physics-grounded primitives for `[OS] Vantablack`: **Part I (Inventions 1–4)** resolves the immediate epistemic, cryptographic, and timing contradictions audited in [`DEV/EPISTEMIC_AUDIT_V2.md`](EPISTEMIC_AUDIT_V2.md); **Part II (Inventions 5–11)** pushes the architecture to its frontier as an **Epistemic Operating System**. For concrete code targets and verification commands on Part I, see [`DEV/EPISTEMIC_HARDENING.md`](EPISTEMIC_HARDENING.md).
+> Eleven mathematical and physics-grounded primitives for `[OS] Vantablack`: **Part I (Inventions 1–4)** resolves the immediate epistemic, cryptographic, and timing contradictions audited in [`DEV/EPISTEMIC_AUDIT_V2.md`](EPISTEMIC_AUDIT_V2.md); **Part II (Inventions 5–11)** pushes the architecture to its frontier as an **Epistemic Operating System**.
 
 ---
 

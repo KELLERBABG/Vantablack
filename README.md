@@ -15,7 +15,7 @@
 
 <br>
 
-[**Technical Specifications**](docs/SPECIFICATIONS.md) &bull; [**SOTA Benchmark**](docs/SOTA.md) &bull; [**Cryptography Deep Dive**](docs/CRYPTOGRAPHY_DEEP_DIVE.md) &bull; [**Onion Routing Architecture**](docs/ONION_ARCHITECTURE.md) &bull; [**LAN over WAN**](docs/LAN_OVER_WAN.md) &bull; [**Configuration Reference**](docs/config.env.example)
+[**Technical Specifications**](docs/SPECIFICATIONS.md) &bull; [**SOTA Benchmark**](docs/SOTA.md) &bull; [**Onion Routing Architecture**](docs/ONION_ARCHITECTURE.md) &bull; [**LAN over WAN**](docs/LAN_OVER_WAN.md) &bull; [**Configuration Reference**](docs/config.env.example)
 
 </div>
 
@@ -127,10 +127,10 @@ The Level 2 WAN simulation autonomously evaluates 4 resilience invariants. These
 ### Step 1: Start the 7-Node Carrier Mesh
 ```bash
 # Build and start all 7 nodes in detached mode
-docker compose -f docker-compose.wan.yml up --build -d
+docker compose -f docker/docker-compose.wan.yml up --build -d
 
 # View live container logs
-docker compose -f docker-compose.wan.yml logs -f mesh-client
+docker compose -f docker/docker-compose.wan.yml logs -f mesh-client
 ```
 
 ### Step 2: Access the Live Telemetry Dashboard
@@ -157,7 +157,7 @@ curl --socks5 127.0.0.1:1080 http://httpbin.org/ip
 
 ### Step 4: Stop the Simulation
 ```bash
-docker compose -f docker-compose.wan.yml down
+docker compose -f docker/docker-compose.wan.yml down
 ```
 
 ---
@@ -447,7 +447,7 @@ For engineers, cryptographers, and contributors wishing to inspect the mathemati
 * [**Verification & Benchmarks**](docs/VERIFICATION_AND_BENCHMARKS.md) — Real release-mode A/B throughput benchmarks, DPI Shannon entropy data, RFC 4787 NAT matrix, and ProVerif symbolic models.
 * [**Clean-Room Onion Routing**](docs/ONION_ARCHITECTURE.md) — In-depth breakdown of the multi-hop onion peeling protocol, `RLY!` headers, and zero-legacy design.
 * [**LAN over WAN (VPN Layer)**](docs/LAN_OVER_WAN.md) — Road-warrior userspace VPN architecture, TUN drivers, and mobile network roaming.
-* [**Cryptographic Deep Dive**](docs/CRYPTOGRAPHY_DEEP_DIVE.md) — Formal analysis of ML-KEM-768, X25519 hybrid key exchange, directional nonces, and memory security.
+* [**Cryptographic Deep Dive**](docs/SPECIFICATIONS.md#appendix-a--cryptographic-deep-dive) — Formal analysis of ML-KEM-768, X25519 hybrid key exchange, directional nonces, and memory security (Appendix A).
 * [**Configuration Reference**](docs/config.env.example) — Parameter reference for network ports, transit rate limits, and egress allowlists.
 
 ---

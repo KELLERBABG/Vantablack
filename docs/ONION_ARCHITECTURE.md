@@ -112,7 +112,7 @@ flowchart LR
 
 ## 4. Live WAN Simulation with Linux Kernel `tc netem`
 
-The multi-hop onion routing architecture is continuously validated in a live 7-node Docker testbed (`docker-compose.wan.yml`) simulating realistic WAN degradation via Linux `tc netem`:
+The multi-hop onion routing architecture is continuously validated in a live 7-node Docker testbed (`docker/docker-compose.wan.yml`) simulating realistic WAN degradation via Linux `tc netem`:
 
 - **Transatlantic Link (Carrier 1):** 45ms latency $\pm$ 5ms jitter, 1% packet loss.
 - **Transpacific Link (Carrier 2):** 85ms latency $\pm$ 15ms jitter, 3% packet loss, active Byzantine payload corruption.

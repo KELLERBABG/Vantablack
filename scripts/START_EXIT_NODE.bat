@@ -1,6 +1,6 @@
 @echo off
 title Vantablack Exit Node
-cd /d "%~dp0"
+cd /d "%~dp0.."
 cls
 echo ======================================================================
 echo           VANTABLACK - Post-Quantum WAN Mesh Exit Node

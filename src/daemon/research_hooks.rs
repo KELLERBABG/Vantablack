@@ -1,4 +1,4 @@
-//! Live daemon wiring for the seven Tier 1 modules in `docs/DORMANT_MODULES.md`.
+//! Live daemon wiring for the seven Tier 1 modules in `DEV/DORMANT_MODULES.md`.
 //!
 //! Each submodule owns the daemon-side state for one dormant primitive and has a
 //! named hook in the running packet path. Nothing here re-implements a primitive:
