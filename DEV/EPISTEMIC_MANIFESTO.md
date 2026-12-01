@@ -65,5 +65,3 @@ The defining architectural choice for `v2.1.8+`:
 - [`DEV/EPISTEMIC_AUDIT_V2.md`](EPISTEMIC_AUDIT_V2.md) — **What's Not**: Six verified illusions and mathematical/physical contradictions in `v2.1.8`.
 - [`DEV/INVENTIONS_AND_PROOFS.md`](INVENTIONS_AND_PROOFS.md) — **What Could Be**: Eleven primitives (4 core hardening + 7 frontier Epistemic OS inventions), theorems, and complete proofs.
 - [`DEV/UNPRECEDENTED_PRIMITIVES.md`](UNPRECEDENTED_PRIMITIVES.md) — **Beyond Textbooks**: Seven inverted-axiom experimental primitives, proofs, and an honest prior-art audit.
-- [`DEV/EPISTEMIC_HARDENING.md`](EPISTEMIC_HARDENING.md) — **The Build Plan**: Concrete targets, code changes, and verification commands.
-- [`DEV/V3_PIPELINE.md`](V3_PIPELINE.md) — **The `v3.0.0` Agent Pipeline**: Master file index, `v2.x.0` / `v2.0.x` versioning rules, and staged execution gates.

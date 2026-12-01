@@ -294,7 +294,7 @@ jobs:
 
           built=0
           for attempt in 1 2 3; do
-            if docker compose -f docker-compose.wan.yml up -d --build; then
+            if docker compose -f docker/docker-compose.wan.yml up -d --build; then
               built=1
               break
             fi
@@ -305,7 +305,7 @@ jobs:
             echo "::error::docker compose up failed after 3 attempts"
             exit 1
           fi
-          docker compose -f docker-compose.wan.yml ps
+          docker compose -f docker/docker-compose.wan.yml ps
 
           sleep 15
           docker ps

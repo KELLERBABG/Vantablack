@@ -53,8 +53,8 @@ reality-front = ["dep:tokio-rustls", "dep:rustls", "dep:rcgen"]
 # Use AWS-LC as the rustls provider so TLS 1.3 offers the hybrid
 # X25519MLKEM768 key exchange Chrome uses by default.
 pq-tls = ["rustls/aws_lc_rs", "rustls/prefer-post-quantum"]
-# Dormant research primitives (see docs/DORMANT_MODULES.md). Off by default so
-# the production daemon only ships live packet-path modules; enabled in CI.
+# Research primitives (see DEV/DORMANT_MODULES.md). Off by default so the
+# production daemon only ships live packet-path modules; enabled in CI.
 research = []
 
 

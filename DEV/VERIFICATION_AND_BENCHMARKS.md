@@ -85,7 +85,7 @@ flowchart TD
 
 ## 4. Formal Symbolic Models (ProVerif)
 
-Two models ship in applied pi-calculus: [`formal/ghost_session.pv`](../formal/ghost_session.pv) covers the handshake and counter agreement, and [`formal/shardsec_space_time.pv`](../formal/shardsec_space_time.pv) covers one sealed shard against its own key. The queries they contain, and the properties they leave unmodelled, are stated in [`formal/README.md`](../formal/README.md). A claim that is not one of those queries has not been checked by the prover.
+Thirteen models ship in applied pi-calculus under `formal/`, each attested by SHA-256 in `formal/attestations.json` and re-checked by `scripts/formal_verify.sh` (ProVerif 2.05); `build.rs` refuses a changed model without a fresh attestation. `formal/ghost_session.pv` covers the handshake and counter agreement, `formal/shardsec_space_time.pv` covers one sealed shard against its own key, and the other eleven cover circuit equivalence and unlinkability, the session ratchet, braid identity, chrono-erosion, causal polysemy, light-cone hop separation, the monotone combiner, BTCR v2, blind census and the subliminal tail. The queries each model contains, and the properties left unmodelled, are stated in [`formal/README.md`](../formal/README.md). A claim that is not one of those queries has not been checked by the prover.
 
 ---
 
@@ -108,5 +108,5 @@ proverif formal/ghost_session.pv
 proverif formal/shardsec_space_time.pv
 
 # 5. Launch the 7-node Docker WAN Chaos Testbed with Linux tc netem impairments
-docker compose -f docker-compose.wan.yml up --build -d
+docker compose -f docker/docker-compose.wan.yml up --build -d
 ```

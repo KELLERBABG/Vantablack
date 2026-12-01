@@ -95,14 +95,6 @@ DOCS: list[tuple[str, list[tuple[str, str, str, str, str]]]] = [
         "Architecture &amp; VPN",
         [
             (
-                "crypto",
-                "CRYPTOGRAPHY_DEEP_DIVE.md",
-                "Cryptography Deep Dive",
-                "Cryptography Deep Dive",
-                "Mathematical proofs, ML-KEM-768 (Kyber) + X25519 hybrid KEM, Ed25519 "
-                "signing, and RAM-locked volatile zeroization.",
-            ),
-            (
                 "onion",
                 "ONION_ARCHITECTURE.md",
                 "Clean-Room Onion Routing",

@@ -579,9 +579,8 @@ physically distinct.
 ## [2.2.0] - 2026-11-24 - Cryptographic & Formal Credibility (V3 Stage 1)
 
 Completes Stage 1 of [`DEV/V3_PIPELINE.md`](DEV/V3_PIPELINE.md). The BTCr v2 and
-ProVerif work specified in `DEV/EPISTEMIC_HARDENING.md` §1–§2 was already in the
-tree; this entry gates it and fixes the one required property that was still
-process-local.
+ProVerif work that stage specified was already in the tree; this entry gates it
+and fixes the one required property that was still process-local.
 
 - **BTCr spend state now survives a restart (`src/ghost/v2/btcr.rs`):** Ticket
   nullifiers and redeemed work-receipt nullifiers lived only in a process-global
