@@ -961,7 +961,7 @@ pub fn spawn_control_center(
                                             &nc_ref.identity,
                                             &nc_ref.identity.pq_public_key_bytes(),
                                             endpoint,
-                                            lan_endpoints,
+                                            lan_endpoints.clone(),
                                             mesh_port,
                                             nat_code,
                                             caps,
@@ -970,6 +970,21 @@ pub fn spawn_control_center(
                                         let vb_uri = desc.to_uri();
                                         let qr_svg =
                                             vantablack::ghost::v2::fleet::render_qr_svg(&vb_uri)
+                                                .or_else(|_| {
+                                                    let compact = PeerDescriptorV2::sign_new(
+                                                        &nc_ref.identity,
+                                                        &nc_ref.identity.pq_public_key_bytes(),
+                                                        endpoint,
+                                                        lan_endpoints.clone(),
+                                                        mesh_port,
+                                                        nat_code,
+                                                        caps,
+                                                        None,
+                                                    );
+                                                    vantablack::ghost::v2::fleet::render_qr_svg(
+                                                        &compact.to_uri(),
+                                                    )
+                                                })
                                                 .ok();
                                         let body = serde_json::json!({
                                             "success": true,
