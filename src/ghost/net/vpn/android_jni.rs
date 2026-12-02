@@ -1054,9 +1054,10 @@ pub fn drain_once(core: &mut AndroidCore, buf: &mut [u8]) -> bool {
     if n < MIN_FRAME_SIZE {
         return false;
     }
+    let flags = parse_flags(&buf[..n]);
     let ctr = crate::ghost::net::parse_packet_counter_u64(&buf[..n]) as u32;
 
-    if ctr == 0 || ctr == 1 {
+    if (flags & 0x02 == 0) && (ctr == 0 || ctr == 1) {
         let si = buf[OFFSET_SHARD_INDEX] as usize;
         if si < 3 {
             let is_bulk = buf[OFFSET_FLAGS] & 0x01 != 0;
@@ -1234,7 +1235,6 @@ pub fn drain_once(core: &mut AndroidCore, buf: &mut [u8]) -> bool {
         return false;
     }
 
-    let flags = parse_flags(&buf[..n]);
     if flags & 0x02 != 0 {
         let non_hub = core
             .hub_addr

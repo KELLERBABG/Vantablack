@@ -782,34 +782,7 @@
       if (STATE.qrSvg && STATE.qrSvg.startsWith('<svg')) {
         return `<div class="qr-card-spring">${STATE.qrSvg}</div>`;
       }
-      const N = 25;
-      const grid = buildLiquidQrGrid(hashSeedFromText(STATE.pairUri || 'vb-net://pair'));
-      let bars = '';
-      for (let r = 0; r < N; r++) {
-        let c = 0;
-        while (c < N) {
-          if (!grid[r][c]) { c++; continue; }
-          let end = c;
-          while (end + 1 < N && grid[r][end + 1]) end++;
-          const w = (end - c + 1) - 0.16;
-          bars += `<rect x="${c + 0.08}" y="${r + 0.12}" width="${w}" height="0.76" rx="0.38" fill="#0C0D0F" />`;
-          c = end + 1;
-        }
-      }
-      const eye = (x, y) => `
-        <g transform="translate(${x},${y})">
-          <circle cx="3.5" cy="3.5" r="3.08" fill="none" stroke="#0C0D0F" stroke-width="0.95" />
-          <circle cx="3.5" cy="3.5" r="1.52" fill="#0C0D0F" />
-        </g>`;
-      return `
-        <div class="qr-card-spring">
-          <svg viewBox="-1 -1 27 27" role="img" aria-label="Vantablack Connected Liquid Tracks QR">
-            ${eye(0, 0)} ${eye(N - 7, 0)} ${eye(0, N - 7)}
-            ${bars}
-            ${renderStealthVisorGhostEmblem()}
-          </svg>
-        </div>
-      `;
+      return `<div class="qr-card-spring" style="display:flex;align-items:center;justify-content:center;min-height:180px;color:#0C0D0F;font-size:12px;text-align:center;padding:16px;">QR unavailable — copy the invite URI below</div>`;
     }
 
     // ── Interactive Monolith Coal Mesh SVG Map ──

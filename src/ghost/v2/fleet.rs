@@ -1002,9 +1002,12 @@ pub fn render_qr_svg(text: &str) -> Result<String, String> {
     let total = size.saturating_add(quiet.saturating_mul(2));
 
     let mid = size / 2;
-    let has_badge = size >= 29;
-    let badge_half: usize = if size >= 45 { 4 } else { 2 };
-    let badge_modules = badge_half.saturating_mul(2).saturating_add(1) as f32 + 0.3;
+    // ECC-L only provides ~7% error recovery; punching out a center badge hole
+    // destroys too many codewords on dense Version 7–14 invites for phone
+    // cameras (ZXing) to decode reliably. Keep 100% of matrix modules intact.
+    let has_badge = false;
+    let badge_half: usize = 0;
+    let badge_modules = 0.0f32;
     let in_badge = |r: usize, c: usize| -> bool {
         has_badge
             && r >= mid.saturating_sub(badge_half)
