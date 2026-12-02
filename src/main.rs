@@ -110,7 +110,7 @@ const MAX_PEX_PEERS: usize = 32;
 
 const EMBEDDED_SEEDS: &[&str] = &[];
 
-const DEFAULT_BOOTSTRAP_URL: &str = "https://red-star-512e.papababg02.workers.dev/peers?port=55225";
+const DEFAULT_BOOTSTRAP_URL: &str = "http://83.136.248.61:8080/peers?port=55225";
 
 #[cfg(feature = "webview")]
 #[derive(Clone)]
