@@ -134,10 +134,6 @@ class GhostVpnService : VpnService() {
 
             if (fullTunnel) {
                 builder.addRoute("0.0.0.0", 0)
-                try {
-                    builder.addAddress("fd00:66::1", 128)
-                    builder.addRoute("::", 0)
-                } catch (_: Throwable) {}
             } else {
                 // Also intercept hardcoded Google DNS (8.8.8.8 / 8.8.4.4) in Local Ad-Shield mode;
                 // allowed queries are forwarded to 1.1.1.1 / 9.9.9.9 so this cannot loop.

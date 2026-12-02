@@ -60,9 +60,19 @@ pub(crate) fn canonicalize_addr(addr: std::net::SocketAddr) -> std::net::SocketA
 
 use std::ffi::c_void;
 
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+const POLLIN: i16 = 1;
+
 extern "C" {
     fn read(fd: i32, buf: *mut c_void, len: usize) -> isize;
     fn write(fd: i32, buf: *const c_void, len: usize) -> isize;
+    fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
     fn __android_log_print(prio: i32, tag: *const u8, fmt: *const u8, ...) -> i32;
 }
 
@@ -80,7 +90,7 @@ macro_rules! alog {
 }
 
 pub struct AndroidTun {
-    fd: i32,
+    fd: std::sync::atomic::AtomicI32,
     running: Arc<AtomicBool>,
 }
 
@@ -90,15 +100,36 @@ unsafe impl Sync for AndroidTun {}
 impl AndroidTun {
     pub fn from_fd(fd: i32) -> Self {
         Self {
-            fd,
+            fd: std::sync::atomic::AtomicI32::new(fd),
             running: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    pub fn set_fd(&self, fd: i32) {
+        self.fd.store(fd, Ordering::Release);
     }
 }
 
 impl TunDevice for AndroidTun {
     fn read_packet(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = unsafe { read(self.fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+        let fd = self.fd.load(Ordering::Acquire);
+        if fd < 0 {
+            std::thread::sleep(Duration::from_millis(20));
+            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+        }
+        let mut pfd = PollFd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { poll(&mut pfd, 1, 50) };
+        if ready == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+        }
+        if ready < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let n = unsafe { read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
         if n < 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -106,12 +137,13 @@ impl TunDevice for AndroidTun {
     }
 
     fn write_packet(&self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = unsafe { write(self.fd, buf.as_ptr() as *const c_void, buf.len()) };
+        let fd = self.fd.load(Ordering::Acquire);
+        let n = unsafe { write(fd, buf.as_ptr() as *const c_void, buf.len()) };
         if n < 0 {
             let err = std::io::Error::last_os_error();
             alog!(
                 "AndroidTun::write_packet failed (fd={}, len={}): {}",
-                self.fd,
+                fd,
                 buf.len(),
                 err
             );
@@ -1473,7 +1505,11 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_updateTun(
     let Some(core) = (unsafe { (ptr as *mut AndroidCore).as_mut() }) else {
         return;
     };
-    core.tun = Some(AndroidTun::from_fd(tun_fd));
+    if let Some(tun) = core.tun.as_ref() {
+        tun.set_fd(tun_fd);
+    } else {
+        core.tun = Some(AndroidTun::from_fd(tun_fd));
+    }
 }
 
 #[no_mangle]
