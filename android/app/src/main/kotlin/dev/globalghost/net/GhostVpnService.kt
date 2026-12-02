@@ -511,7 +511,7 @@ class GhostVpnService : VpnService() {
         const val EXTRA_SEARCH_DOMAIN = "search_domain"
         const val EXTRA_RENDEZVOUS_URL = "rendezvous_url"
         const val EXTRA_INVITE = "invite"
-        const val DEFAULT_RENDEZVOUS_URL = "https://red-star-512e.papababg02.workers.dev/peers?port=55225"
+        const val DEFAULT_RENDEZVOUS_URL = "http://83.136.248.61:8080/peers?port=55225"
         @Volatile var isRunning = false
         @Volatile var activePtr: Long = 0L
         @Volatile var currentHubAddr: String = "auto"
