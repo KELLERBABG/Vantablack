@@ -396,6 +396,7 @@ pub struct AndroidCore {
     pub known_peers: Mutex<std::collections::HashMap<std::net::SocketAddr, ([u8; 32], [u8; 4])>>,
     pub bye_sent: AtomicBool,
     pub lan_ip: Mutex<Option<std::net::Ipv4Addr>>,
+    pub pinned_hub: Mutex<Option<std::net::SocketAddr>>,
     pub pinned_peers: Mutex<Vec<std::net::SocketAddr>>,
     pub pending_hs: Mutex<std::collections::HashMap<std::net::SocketAddr, PendingAndroidHs>>,
     pub rx_hs_shards: Mutex<std::collections::HashMap<(std::net::SocketAddr, u32), RxHsShards>>,
@@ -412,6 +413,32 @@ impl AndroidCore {
     fn clear_session(&self) {
         *self.session_key.lock() = None;
         *self.ratchet.lock() = None;
+    }
+
+    fn maybe_activate_hub(&mut self, src: std::net::SocketAddr, key: [u8; 32], sh: [u8; 4]) {
+        self.known_peers.lock().insert(src, (key, sh));
+        let pinned = *self.pinned_hub.lock();
+        let should_switch = if let Some(pin) = pinned {
+            // An explicitly configured/selected Exit Hub always takes priority over
+            // LAN peers so two phones on the same Wi-Fi cannot hijack each other.
+            src == pin || src.ip() == pin.ip()
+        } else {
+            let is_current_hub = self
+                .hub_addr
+                .map(|h| src == h || src.ip() == h.ip())
+                .unwrap_or(false);
+            self.hub_addr.is_none()
+                || self.session_key.lock().is_none()
+                || !is_tunnel_healthy(self)
+                || is_current_hub
+        };
+        if should_switch {
+            self.hub_addr = Some(src);
+            self.state.rotate_epoch();
+            self.state.set_key(key);
+            self.state.note_inbound();
+            self.install_session(key, sh);
+        }
     }
 }
 
@@ -1190,22 +1217,7 @@ pub fn drain_once(core: &mut AndroidCore, buf: &mut [u8]) -> bool {
                                                 );
                                                 let _ = sock.send_to(&gtf, src);
                                             }
-                                            core.known_peers.lock().insert(src, (key, sh));
-                                            let is_current_hub = core
-                                                .hub_addr
-                                                .map(|h| src == h || src.ip() == h.ip())
-                                                .unwrap_or(false);
-                                            if core.hub_addr.is_none()
-                                                || core.session_key.lock().is_none()
-                                                || !is_tunnel_healthy(core)
-                                                || is_current_hub
-                                            {
-                                                core.hub_addr = Some(src);
-                                                core.state.rotate_epoch();
-                                                core.state.set_key(key);
-                                                core.state.note_inbound();
-                                                core.install_session(key, sh);
-                                            }
+                                            core.maybe_activate_hub(src, key, sh);
                                             alog!(
                                                 "drain_once: responded to incoming handshake from {:?} (total peers={})",
                                                 src,
@@ -1252,22 +1264,7 @@ pub fn drain_once(core: &mut AndroidCore, buf: &mut [u8]) -> bool {
                                             }
                                         };
                                         if let Some((key, sh)) = derived {
-                                            core.known_peers.lock().insert(src, (key, sh));
-                                            let is_current_hub = core
-                                                .hub_addr
-                                                .map(|h| src == h || src.ip() == h.ip())
-                                                .unwrap_or(false);
-                                            if core.hub_addr.is_none()
-                                                || core.session_key.lock().is_none()
-                                                || !is_tunnel_healthy(core)
-                                                || is_current_hub
-                                            {
-                                                core.hub_addr = Some(src);
-                                                core.state.rotate_epoch();
-                                                core.state.set_key(key);
-                                                core.state.note_inbound();
-                                                core.install_session(key, sh);
-                                            }
+                                            core.maybe_activate_hub(src, key, sh);
                                             alog!(
                                                 "drain_once: completed handshake with {:?} (total peers={})",
                                                 src,
@@ -1466,6 +1463,7 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_init(
         known_peers: Mutex::new(std::collections::HashMap::new()),
         bye_sent: AtomicBool::new(false),
         lan_ip: Mutex::new(None),
+        pinned_hub: Mutex::new(None),
         pinned_peers: Mutex::new(Vec::new()),
         pending_hs: Mutex::new(std::collections::HashMap::new()),
         rx_hs_shards: Mutex::new(std::collections::HashMap::new()),
@@ -1694,6 +1692,7 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_start(
     let _ = sock.set_broadcast(true);
     let _ = sock.set_read_timeout(Some(Duration::from_millis(15)));
 
+    *core.pinned_hub.lock() = None;
     if !addr.is_empty()
         && addr != "auto"
         && !addr.starts_with("0.0.0.0")
@@ -1701,8 +1700,9 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_start(
     {
         if let Ok(hub) = addr.parse::<std::net::SocketAddr>() {
             let hub = canonicalize_addr(hub);
+            *core.pinned_hub.lock() = Some(hub);
+            core.hub_addr = Some(hub);
             if let Some((key, sh)) = perform_handshake(&sock, hub, &core.identity) {
-                core.hub_addr = Some(hub);
                 core.known_peers.lock().insert(hub, (key, sh));
                 core.state.rotate_epoch();
                 core.state.set_key(key);
@@ -1713,10 +1713,11 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_start(
     }
 
     if core.session_key.lock().is_none() {
+        let has_pinned = core.pinned_hub.lock().is_some();
         let found = perform_lan_discovery(&sock, &core.identity);
         for (peer, key, sh) in found {
             core.known_peers.lock().insert(peer, (key, sh));
-            if core.session_key.lock().is_none() {
+            if !has_pinned && core.session_key.lock().is_none() {
                 core.hub_addr = Some(peer);
                 core.state.rotate_epoch();
                 core.state.set_key(key);
@@ -1847,7 +1848,15 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_scanLan(
     let Some(sock) = core.sock.as_ref() else {
         return 0;
     };
-    if core.session_key.lock().is_none() || !is_tunnel_healthy(core) {
+    if let Some(pin) = *core.pinned_hub.lock() {
+        let on_pinned = core
+            .hub_addr
+            .map(|h| h == pin || h.ip() == pin.ip())
+            .unwrap_or(false);
+        if !on_pinned || core.session_key.lock().is_none() || !is_tunnel_healthy(core) {
+            initiate_nonblocking_handshake(core, sock, pin);
+        }
+    } else if core.session_key.lock().is_none() || !is_tunnel_healthy(core) {
         if let Some(hub) = core.hub_addr {
             initiate_nonblocking_handshake(core, sock, hub);
         }
@@ -1904,10 +1913,17 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_selectHub(
         Ok(s) => s.into(),
         Err(_) => return 0,
     };
+    if addr_str == "auto" {
+        *core.pinned_hub.lock() = None;
+        alog!("selectHub: cleared pinned hub (auto mesh)");
+        return 1;
+    }
     let Ok(peer) = addr_str.parse::<std::net::SocketAddr>() else {
         return 0;
     };
     let peer = canonicalize_addr(peer);
+    *core.pinned_hub.lock() = Some(peer);
+    core.hub_addr = Some(peer);
     let session = core
         .known_peers
         .lock()
