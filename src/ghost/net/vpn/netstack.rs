@@ -566,7 +566,7 @@ fn spawn_proxy(
                                         if done_r.is_set() {
                                             break;
                                         }
-                                        std::thread::sleep(Duration::from_millis(10));
+                                        std::thread::sleep(Duration::from_millis(1));
                                     }
                                     Err(mpsc::TrySendError::Disconnected(_)) => break,
                                 }

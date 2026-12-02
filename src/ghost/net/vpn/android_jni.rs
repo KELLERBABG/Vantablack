@@ -167,7 +167,16 @@ fn control_frame(
         flags: crate::ghost::net::FLAG_TUNNEL,
         tail: [0u8; crate::ghost::net::JITTER_MAX],
     };
-    crate::ghost::net::try_build_gtf_v2_frame(&meta, &shard, &tag).unwrap_or_default()
+    let compact = std::env::var(crate::ghost::v2::regime::REGIME_ENV)
+        .ok()
+        .and_then(|r| crate::ghost::v2::regime::Regime::parse(&r))
+        .map(|r| !r.timing_hardened())
+        .unwrap_or(false);
+    if compact {
+        crate::ghost::net::try_build_gtf_v2_compact_frame(&meta, &shard, &tag).unwrap_or_default()
+    } else {
+        crate::ghost::net::try_build_gtf_v2_frame(&meta, &shard, &tag).unwrap_or_default()
+    }
 }
 
 fn tunnel_frame(
@@ -200,7 +209,16 @@ fn tunnel_frame(
         flags: crate::ghost::net::FLAG_TUNNEL,
         tail: [0u8; crate::ghost::net::JITTER_MAX],
     };
-    crate::ghost::net::try_build_gtf_v2_frame(&meta, &shard, &tag).unwrap_or_default()
+    let compact = std::env::var(crate::ghost::v2::regime::REGIME_ENV)
+        .ok()
+        .and_then(|r| crate::ghost::v2::regime::Regime::parse(&r))
+        .map(|r| !r.timing_hardened())
+        .unwrap_or(false);
+    if compact {
+        crate::ghost::net::try_build_gtf_v2_compact_frame(&meta, &shard, &tag).unwrap_or_default()
+    } else {
+        crate::ghost::net::try_build_gtf_v2_frame(&meta, &shard, &tag).unwrap_or_default()
+    }
 }
 
 fn receiver_open(
