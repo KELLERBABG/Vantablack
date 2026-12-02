@@ -668,6 +668,36 @@ pub fn try_build_gtf_v2_frame(
     Ok(packet)
 }
 
+/// Builds a GTF v2 bulk frame sized to the actual payload without 1472-byte
+/// padding (for latency-sensitive `Fast`/`Shielded` regimes where 5G MTU
+/// fragmentation would otherwise throttle throughput).
+pub fn try_build_gtf_v2_compact_frame(
+    h: &GtfV2Header,
+    payload: &[u8],
+    auth_tag: &[u8; 16],
+) -> Result<Vec<u8>, &'static str> {
+    if payload.len() > V2_MAX_BULK_PAYLOAD_LEN {
+        return Err("payload exceeds GTF v2 capacity");
+    }
+    let tag_start = (V2_OFFSET_PAYLOAD_START + payload.len()).max(MIN_FRAME_SIZE - 16);
+    let total = tag_start + 16;
+    let mut packet = vec![0u8; total];
+    packet[V2_OFFSET_SESSION_HASH..V2_OFFSET_SESSION_HASH + 4].copy_from_slice(&h.session_hash);
+    packet[V2_OFFSET_RESERVED..V2_OFFSET_RESERVED + 4].copy_from_slice(&[0u8; 4]);
+    packet[V2_OFFSET_SHARD_INDEX] = h.shard_index;
+    packet[V2_OFFSET_FLAGS] =
+        FLAG_V2 | (h.flags & (FLAG_BULK | FLAG_TUNNEL | FLAG_DUMMY | FLAG_SHARDSEC)) | FLAG_BULK;
+    packet[V2_OFFSET_PACKET_COUNTER..V2_OFFSET_PACKET_COUNTER + 8]
+        .copy_from_slice(&h.counter.to_be_bytes());
+    packet[V2_OFFSET_RATCHET_EPOCH..V2_OFFSET_RATCHET_EPOCH + 8]
+        .copy_from_slice(&h.epoch.to_be_bytes());
+    packet[V2_OFFSET_NONCE..V2_OFFSET_NONCE + 12].copy_from_slice(&h.nonce);
+    packet[V2_OFFSET_PAYLOAD_START..V2_OFFSET_PAYLOAD_START + payload.len()]
+        .copy_from_slice(payload);
+    packet[tag_start..total].copy_from_slice(auth_tag);
+    Ok(packet)
+}
+
 pub fn build_gtf_v2_frame(h: &GtfV2Header, payload: &[u8], auth_tag: &[u8; 16]) -> Vec<u8> {
     try_build_gtf_v2_frame(h, payload, auth_tag).unwrap_or_else(|e| {
         panic!(
@@ -1291,7 +1321,9 @@ pub fn extract_payload(buf: &[u8]) -> &[u8] {
     let (start, tag_start) = if is_v2_frame(buf) {
         (
             V2_OFFSET_PAYLOAD_START,
-            if is_bulk_frame(buf) {
+            if is_bulk_frame(buf) && buf.len() >= V2_OFFSET_PAYLOAD_START + 16 {
+                buf.len() - 16
+            } else if is_bulk_frame(buf) {
                 V2_BULK_OFFSET_AUTH_TAG_START
             } else {
                 V2_OFFSET_AUTH_TAG_START
@@ -1310,7 +1342,9 @@ pub fn extract_payload(buf: &[u8]) -> &[u8] {
 
 pub fn extract_auth_tag(buf: &[u8]) -> &[u8] {
     let tag_start = if is_v2_frame(buf) {
-        if is_bulk_frame(buf) {
+        if is_bulk_frame(buf) && buf.len() >= V2_OFFSET_PAYLOAD_START + 16 {
+            buf.len() - 16
+        } else if is_bulk_frame(buf) {
             V2_BULK_OFFSET_AUTH_TAG_START
         } else {
             V2_OFFSET_AUTH_TAG_START

@@ -121,7 +121,23 @@ pub(crate) async fn send_tunnel_frame(
         .expect("sealing an owned buffer cannot fail");
     let tag: [u8; 16] = framed[framed.len() - 16..].try_into().unwrap();
     let framed = frame_shard(&framed);
-    let frame = net::build_gtf_v2_frame(&ctx.header(0, true, net::FLAG_TUNNEL), &framed, &tag);
+    let compact = std::env::var(vantablack::ghost::v2::regime::REGIME_ENV)
+        .ok()
+        .and_then(|r| vantablack::ghost::v2::regime::Regime::parse(&r))
+        .map(|r| !r.timing_hardened())
+        .unwrap_or(true);
+    let frame = if compact {
+        net::try_build_gtf_v2_compact_frame(
+            &ctx.header(0, true, net::FLAG_TUNNEL),
+            &framed,
+            &tag,
+        )
+        .unwrap_or_else(|_| {
+            net::build_gtf_v2_frame(&ctx.header(0, true, net::FLAG_TUNNEL), &framed, &tag)
+        })
+    } else {
+        net::build_gtf_v2_frame(&ctx.header(0, true, net::FLAG_TUNNEL), &framed, &tag)
+    };
     nc.stats.packets_sent.fetch_add(1, Ordering::Relaxed);
     nc.stats
         .bytes_sent
