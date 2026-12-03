@@ -21,7 +21,11 @@ pub trait HsmBackend: Send + Sync {
 
     fn verify(&self, data: &[u8], signature: &[u8; 64]) -> bool;
 
-    fn derive_session_key(&self, context: &[u8]) -> [u8; 32];
+    /// Derive a session key from the backend's own key material **and** the
+    /// caller's secret. Both are required: everything else in reach here (the
+    /// fingerprint, the public key, the context label) is public or transmitted,
+    /// so a derivation over those alone is reproducible by anyone.
+    fn derive_session_key(&self, context: &[u8], secret: &[u8]) -> [u8; 32];
 
     fn backend_type(&self) -> &'static str;
 
@@ -100,13 +104,20 @@ impl HsmBackend for SoftwareTpm {
         self.verifying_key.verify(data, &sig).is_ok()
     }
 
-    fn derive_session_key(&self, context: &[u8]) -> [u8; 32] {
+    fn derive_session_key(&self, context: &[u8], secret: &[u8]) -> [u8; 32] {
         use hkdf::Hkdf;
         use sha2::Sha256;
-        let hk = Hkdf::<Sha256>::new(Some(self.fingerprint.as_bytes()), context);
+        // The extract step's IKM is the identity seed plus the caller's secret;
+        // `context` is only the salt. The fingerprint is deliberately not an
+        // input — it is the first eight bytes of the public key, printed on the
+        // wire and in every peer listing, so salting with it keyed nothing.
+        let mut ikm = Vec::with_capacity(32 + secret.len());
+        ikm.extend_from_slice(&self.signing_key_bytes);
+        ikm.extend_from_slice(secret);
+        let hk = Hkdf::<Sha256>::new(Some(context), &ikm);
         let mut session_key = [0u8; 32];
         hk.expand(b"GHOST_NET_HSM_SESSION_KEY", &mut session_key)
-            .unwrap();
+            .expect("32 bytes is a valid HKDF-SHA256 output length");
         session_key
     }
 
@@ -178,13 +189,15 @@ impl HsmBackend for Tpm2Backend {
         verifying_key.verify(data, &sig).is_ok()
     }
 
-    fn derive_session_key(&self, context: &[u8]) -> [u8; 32] {
+    fn derive_session_key(&self, context: &[u8], secret: &[u8]) -> [u8; 32] {
         use hkdf::Hkdf;
         use sha2::Sha256;
-        let hk = Hkdf::<Sha256>::new(Some(self.fingerprint.as_bytes()), context);
+        // The hardware key never enters process memory, so the caller's secret is
+        // the only IKM available here; `context` is the salt.
+        let hk = Hkdf::<Sha256>::new(Some(context), secret);
         let mut session_key = [0u8; 32];
         hk.expand(b"GHOST_NET_HSM_SESSION_KEY", &mut session_key)
-            .unwrap();
+            .expect("32 bytes is a valid HKDF-SHA256 output length");
         session_key
     }
 
@@ -243,13 +256,15 @@ impl HsmBackend for Pkcs11Backend {
         verifying_key.verify(data, &sig).is_ok()
     }
 
-    fn derive_session_key(&self, context: &[u8]) -> [u8; 32] {
+    fn derive_session_key(&self, context: &[u8], secret: &[u8]) -> [u8; 32] {
         use hkdf::Hkdf;
         use sha2::Sha256;
-        let hk = Hkdf::<Sha256>::new(Some(self.fingerprint.as_bytes()), context);
+        // Same shape as the TPM backend: the module's key stays inside the HSM,
+        // so the caller's secret is the IKM and `context` is the salt.
+        let hk = Hkdf::<Sha256>::new(Some(context), secret);
         let mut session_key = [0u8; 32];
         hk.expand(b"GHOST_NET_HSM_SESSION_KEY", &mut session_key)
-            .unwrap();
+            .expect("32 bytes is a valid HKDF-SHA256 output length");
         session_key
     }
 
@@ -376,10 +391,29 @@ mod tests {
     #[test]
     fn test_software_tpm_derive_session_key() {
         let tpm = SoftwareTpm::generate_fresh();
-        let key1 = tpm.derive_session_key(b"context1");
-        let key2 = tpm.derive_session_key(b"context2");
+        let key1 = tpm.derive_session_key(b"context1", b"shared-secret-a");
+        let key2 = tpm.derive_session_key(b"context2", b"shared-secret-a");
         assert_ne!(key1, key2, "Different contexts should yield different keys");
         assert_eq!(key1.len(), 32);
+    }
+
+    #[test]
+    fn the_derivation_depends_on_secret_material() {
+        let tpm = SoftwareTpm::generate_fresh();
+        let a = tpm.derive_session_key(b"context", b"shared-secret-a");
+        let b = tpm.derive_session_key(b"context", b"shared-secret-b");
+        assert_ne!(
+            a, b,
+            "a key that does not move with the secret is not keyed by it"
+        );
+
+        // The fingerprint is public; it must not be able to stand in for the secret.
+        let other = SoftwareTpm::generate_fresh();
+        assert_ne!(
+            a,
+            other.derive_session_key(b"context", b"shared-secret-a"),
+            "two identities must not derive the same key from the same secret"
+        );
     }
 
     #[test]

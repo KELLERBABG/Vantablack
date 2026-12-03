@@ -73,4 +73,6 @@ pub(crate) mod rendezvous;
 #[cfg(feature = "research")]
 pub(crate) mod research_hooks;
 pub(crate) mod srtp;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub(crate) mod tunnel;

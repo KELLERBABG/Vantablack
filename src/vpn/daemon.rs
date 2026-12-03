@@ -309,3 +309,27 @@ pub fn init_vpn_mode_with_rotator(
 pub fn init_vpn_mode() -> anyhow::Result<Option<VpnMode>> {
     init_vpn_mode_with_rotator(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disabled_vpn_reports_no_metrics_and_no_telemetry_body() {
+        // The control center and the Prometheus scrape both consume this trio;
+        // a disabled VPN has to say so explicitly rather than export zeros that
+        // look like a live tunnel sitting at counter 0.
+        let mode: Option<VpnMode> = None;
+        let (role, prom, json) = vpn_export(&mode);
+        assert_eq!(role, "disabled");
+        assert!(
+            prom.is_empty(),
+            "a disabled VPN must not emit a Prometheus body"
+        );
+        assert_eq!(
+            json,
+            serde_json::json!({}),
+            "and an empty telemetry object, not zeroed counters"
+        );
+    }
+}

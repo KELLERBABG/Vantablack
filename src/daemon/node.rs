@@ -2813,3 +2813,91 @@ pub(crate) async fn run_node(
         }
     }
 }
+
+#[cfg(test)]
+mod trusted_exit_tests {
+    use super::resolve_trusted_exits;
+    use std::collections::HashSet;
+
+    fn set(items: &[&str]) -> HashSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn public_mode_is_not_an_exit_node_by_default() {
+        let (is_exit, allow) = resolve_trusted_exits("public", false, false, None);
+        assert!(
+            !is_exit,
+            "public mode must not silently relay for strangers"
+        );
+        assert!(allow.is_empty(), "a non-exit node needs no allowlist");
+    }
+
+    #[test]
+    fn a_private_mode_is_an_exit_node_with_an_open_allowlist() {
+        for mode in ["ghost", "private", "", "  private  "] {
+            let (is_exit, allow) = resolve_trusted_exits(mode, false, false, None);
+            assert!(is_exit, "mode {mode:?} should be an exit node by default");
+            assert_eq!(allow, set(&["any"]));
+        }
+    }
+
+    #[test]
+    fn the_public_mode_check_ignores_case_and_padding() {
+        let (is_exit, _) = resolve_trusted_exits("  PUBLIC ", false, false, None);
+        assert!(!is_exit);
+    }
+
+    #[test]
+    fn an_explicit_switch_overrides_the_mode_default() {
+        let (on, allow_on) = resolve_trusted_exits("public", true, false, None);
+        assert!(on, "GHOST_EXIT=1 must turn relaying on even in public mode");
+        assert_eq!(allow_on, set(&["any"]));
+
+        let (off, allow_off) = resolve_trusted_exits("ghost", false, true, None);
+        assert!(
+            !off,
+            "GHOST_EXIT=0 must turn relaying off even in private mode"
+        );
+        assert!(allow_off.is_empty());
+    }
+
+    #[test]
+    fn off_wins_when_both_switches_are_set() {
+        let (is_exit, _) = resolve_trusted_exits("ghost", true, true, None);
+        assert!(!is_exit, "a contradictory config must fail closed");
+    }
+
+    #[test]
+    fn an_allowlist_is_trimmed_and_drops_empty_entries() {
+        let (is_exit, allow) = resolve_trusted_exits("public", true, false, Some("a, b ,,  c ,"));
+        assert!(is_exit);
+        assert_eq!(allow, set(&["a", "b", "c"]));
+    }
+
+    #[test]
+    fn an_explicit_allowlist_is_never_replaced_with_any() {
+        let (is_exit, allow) = resolve_trusted_exits("ghost", false, false, Some("peer-1"));
+        assert!(is_exit);
+        assert_eq!(allow, set(&["peer-1"]), "the operator's list must survive");
+        assert!(!allow.contains("any"));
+    }
+
+    #[test]
+    fn an_allowlist_survives_even_when_relaying_is_off() {
+        let (is_exit, allow) = resolve_trusted_exits("ghost", false, true, Some("peer-1,peer-2"));
+        assert!(!is_exit);
+        assert_eq!(
+            allow,
+            set(&["peer-1", "peer-2"]),
+            "the parsed list is returned even though relaying is disabled"
+        );
+    }
+
+    #[test]
+    fn an_empty_allowlist_string_is_treated_as_absent() {
+        let (is_exit, allow) = resolve_trusted_exits("ghost", false, false, Some("  ,  ,"));
+        assert!(is_exit);
+        assert_eq!(allow, set(&["any"]));
+    }
+}
