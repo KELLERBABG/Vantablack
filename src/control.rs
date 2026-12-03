@@ -2279,3 +2279,245 @@ fn handle_get_threat_shield(
     .to_string();
     ("HTTP/1.1 200 OK", body, "application/json")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(headers: &[&str]) -> String {
+        let mut s = String::from("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+        for h in headers {
+            s.push_str(h);
+            s.push_str("\r\n");
+        }
+        s.push_str("\r\n");
+        s
+    }
+
+    // ── pin_matches: the PIN comparison the control center leans on.
+
+    #[test]
+    fn the_exact_pin_matches() {
+        assert!(pin_matches("4821", Some("4821")));
+        assert!(pin_matches("0", Some("0")));
+    }
+
+    #[test]
+    fn wrong_pins_do_not_match() {
+        assert!(!pin_matches("4821", Some("4822")));
+        assert!(!pin_matches("4821", Some("1234")));
+        assert!(!pin_matches("4821", Some("")));
+    }
+
+    #[test]
+    fn a_pin_that_is_only_a_prefix_or_an_extension_does_not_match() {
+        assert!(
+            !pin_matches("12345", Some("1234")),
+            "a prefix must not pass"
+        );
+        assert!(
+            !pin_matches("1234", Some("12345")),
+            "an extension must not pass"
+        );
+    }
+
+    #[test]
+    fn a_missing_pin_header_never_matches_a_configured_pin() {
+        assert!(!pin_matches("4821", None));
+    }
+
+    // ── header_pin / is_origin_allowed: the request parsers in front of it.
+
+    #[test]
+    fn the_pin_header_is_read_case_insensitively() {
+        let r = req(&["X-Pin: 4821"]);
+        assert_eq!(header_pin(&r).map(str::trim), Some("4821"));
+        let r = req(&["x-pin:4821"]);
+        assert_eq!(header_pin(&r).map(str::trim), Some("4821"));
+        let r = req(&["X-PIN:   4821   "]);
+        assert_eq!(
+            header_pin(&r),
+            Some("4821"),
+            "surrounding whitespace is trimmed"
+        );
+    }
+
+    #[test]
+    fn a_similarly_named_header_is_not_the_pin() {
+        let r = req(&["X-Pinned: 4821", "X-Pin-Code: 4821"]);
+        assert_eq!(header_pin(&r), None);
+    }
+
+    #[test]
+    fn a_request_without_a_pin_header_returns_none() {
+        assert_eq!(header_pin(&req(&[])), None);
+    }
+
+    #[test]
+    fn a_request_with_no_origin_is_allowed() {
+        // curl, the desktop webview and native callers send no Origin at all.
+        assert!(is_origin_allowed(&req(&[]), 2270));
+    }
+
+    #[test]
+    fn the_loopback_origins_for_this_port_are_allowed() {
+        assert!(is_origin_allowed(
+            &req(&["Origin: http://127.0.0.1:2270"]),
+            2270
+        ));
+        assert!(is_origin_allowed(
+            &req(&["Origin: http://localhost:2270"]),
+            2270
+        ));
+        assert!(is_origin_allowed(
+            &req(&["origin: http://127.0.0.1:2270"]),
+            2270
+        ));
+    }
+
+    #[test]
+    fn a_foreign_origin_is_refused() {
+        // The CSRF gate: a page on another site must not drive this API.
+        assert!(!is_origin_allowed(
+            &req(&["Origin: https://evil.example"]),
+            2270
+        ));
+        assert!(!is_origin_allowed(
+            &req(&["Origin: http://evil.example:2270"]),
+            2270
+        ));
+        assert!(!is_origin_allowed(&req(&["Origin: null"]), 2270));
+    }
+
+    #[test]
+    fn the_right_host_on_the_wrong_port_or_scheme_is_refused() {
+        assert!(!is_origin_allowed(
+            &req(&["Origin: http://127.0.0.1:2271"]),
+            2270
+        ));
+        assert!(!is_origin_allowed(
+            &req(&["Origin: https://127.0.0.1:2270"]),
+            2270
+        ));
+    }
+
+    #[test]
+    fn the_json_body_is_parsed_out_of_the_request() {
+        let raw =
+            "POST /api/mode HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{\"mode\":\"ghost\"}";
+        assert_eq!(json_body(raw)["mode"], "ghost");
+    }
+
+    #[test]
+    fn a_missing_or_malformed_body_is_null() {
+        assert!(json_body("GET / HTTP/1.1\r\n\r\n").is_null());
+        assert!(json_body("POST / HTTP/1.1\r\n\r\n{not json").is_null());
+    }
+
+    #[test]
+    fn the_pac_port_defaults_to_the_socks_port() {
+        assert_eq!(
+            pac_port_from_request("GET /proxy.pac HTTP/1.1\r\n", 1080),
+            1080
+        );
+        assert_eq!(pac_port_from_request("", 9050), 9050);
+    }
+
+    #[test]
+    fn the_pac_port_is_taken_from_the_query_when_it_is_in_range() {
+        assert_eq!(
+            pac_port_from_request("GET /p.pac?port=1082 HTTP/1.1\r\n", 1080),
+            1082
+        );
+        assert_eq!(
+            pac_port_from_request("GET /p.pac?a=1&port=1083 HTTP/1.1\r\n", 1080),
+            1083
+        );
+    }
+
+    #[test]
+    fn a_pac_port_outside_the_window_falls_back_to_the_default() {
+        assert_eq!(
+            pac_port_from_request("GET /p.pac?port=1084 HTTP/1.1\r\n", 1080),
+            1080
+        );
+        assert_eq!(
+            pac_port_from_request("GET /p.pac?port=1079 HTTP/1.1\r\n", 1080),
+            1080
+        );
+        assert_eq!(
+            pac_port_from_request("GET /p.pac?port=abc HTTP/1.1\r\n", 1080),
+            1080
+        );
+    }
+
+    #[test]
+    fn the_pac_port_comes_from_the_request_line_not_a_header() {
+        let raw = "GET /p.pac?port=1081 HTTP/1.1\r\nX-Echo: ?port=1083\r\n\r\n";
+        assert_eq!(pac_port_from_request(raw, 1080), 1081);
+    }
+
+    // ── small statistics helpers used by the telemetry endpoints.
+
+    #[test]
+    fn rounding_is_half_away_from_zero_at_the_cut() {
+        assert_eq!(round(1.2349, 2), 1.23);
+        assert_eq!(round(1.236, 2), 1.24);
+        assert_eq!(round(2.6, 0), 3.0);
+        assert_eq!(round(-1.236, 2), -1.24);
+    }
+
+    #[test]
+    fn the_percentile_covers_its_endpoints_and_median() {
+        let s = [5.0, 1.0, 3.0, 2.0, 4.0];
+        assert_eq!(percentile(&s, 0.0), 1.0);
+        assert_eq!(percentile(&s, 0.5), 3.0);
+        assert_eq!(percentile(&s, 1.0), 5.0);
+        assert_eq!(percentile(&s, 0.25), 2.0);
+    }
+
+    #[test]
+    fn the_percentile_of_nothing_is_zero() {
+        assert_eq!(percentile(&[], 0.5), 0.0);
+        assert_eq!(mean(&[]), 0.0);
+    }
+
+    #[test]
+    fn the_mean_averages_the_samples() {
+        assert_eq!(mean(&[1.0, 2.0, 3.0, 4.0]), 2.5);
+        assert_eq!(mean(&[7.0]), 7.0);
+    }
+
+    // ── NAT classification reported to peers.
+
+    #[test]
+    fn every_nat_type_has_a_distinct_wire_code() {
+        let codes = [
+            nat_type_to_code(NatType::Direct),
+            nat_type_to_code(NatType::Cone),
+            nat_type_to_code(NatType::Restricted),
+            nat_type_to_code(NatType::Symmetric),
+            nat_type_to_code(NatType::Unknown),
+        ];
+        assert_eq!(codes[0], NAT_DIRECT);
+        assert_eq!(codes[1], NAT_CONE);
+        assert_eq!(codes[2], NAT_RESTRICTED);
+        assert_eq!(codes[3], NAT_SYMMETRIC);
+        assert_eq!(codes[4], NAT_UNKNOWN);
+        let unique: std::collections::HashSet<u8> = codes.iter().copied().collect();
+        assert_eq!(unique.len(), codes.len(), "wire codes must not collide");
+    }
+
+    #[test]
+    fn an_undetected_nat_type_is_labeled_for_the_ui() {
+        assert_eq!(nat_type_label(NatType::Unknown), "Detecting");
+        assert_ne!(nat_type_label(NatType::Direct), "Detecting");
+    }
+
+    #[test]
+    fn a_vpn_hub_advertises_the_hub_capability() {
+        let caps = local_capability_flags("hub");
+        assert_ne!(caps & CAP_VPN_HUB, 0, "a hub must advertise CAP_VPN_HUB");
+        assert_ne!(caps & CAP_EXIT, 0, "a hub relays as an exit by default");
+    }
+}

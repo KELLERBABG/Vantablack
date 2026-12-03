@@ -35,6 +35,16 @@ pub(crate) struct SpoolKey {
     pub(crate) epoch: u64,
     pub(crate) counter: u64,
     pub(crate) pre_session_src: Option<SocketAddr>,
+    /// Whether the shards collect here already opened (ShardSec) or still sealed.
+    ///
+    /// The two schemes must never share a bucket: the ShardSec path stores shards
+    /// it has *opened* under their own per-shard key, while the plain path stores
+    /// raw wire bytes. Bucketing on `(session_hash, epoch, counter)` alone let an
+    /// attacker send a frame with the ShardSec flag cleared to the same counter,
+    /// placing chosen bytes where the reconstructor expected authenticated
+    /// plaintext — and the assembled message is never covered by an AEAD of its
+    /// own, so nothing downstream could catch it.
+    pub(crate) shardsec: bool,
 }
 
 impl SpoolKey {
@@ -45,6 +55,7 @@ impl SpoolKey {
             epoch: v2.map_or(0, |meta| meta.epoch),
             counter: net::parse_packet_counter_u64(datagram),
             pre_session_src: (session_hash == [0, 0, 0, 0]).then_some(src),
+            shardsec: v2.is_some_and(|meta| meta.shardsec),
         }
     }
 }
@@ -634,6 +645,7 @@ mod spool_key_tests {
             epoch: 0,
             counter,
             pre_session_src: Some(src.parse().expect("a loopback address")),
+            shardsec: false,
         }
     }
 
@@ -643,7 +655,72 @@ mod spool_key_tests {
             epoch,
             counter,
             pre_session_src: None,
+            shardsec: false,
         }
+    }
+
+    #[test]
+    pub(crate) fn sealed_and_plain_frames_at_one_counter_are_different_buckets() {
+        let frame = net::build_gtf_frame([0xDE, 0xAD, 0xBE, 0xEF], 11, 0, &[], &[0u8; 16], false);
+        let src: SocketAddr = "127.0.0.1:40004".parse().expect("addr");
+        let sealed_meta = V2FrameMeta {
+            epoch: 2,
+            nonce: [7u8; 12],
+            bulk: false,
+            tail: [0u8; net::JITTER_MAX],
+            shardsec: true,
+        };
+        let plain_meta = V2FrameMeta {
+            shardsec: false,
+            ..sealed_meta
+        };
+
+        let sealed = SpoolKey::of(src, &frame, Some(sealed_meta));
+        let plain = SpoolKey::of(src, &frame, Some(plain_meta));
+        assert_eq!(sealed.session_hash, plain.session_hash);
+        assert_eq!(sealed.epoch, plain.epoch);
+        assert_eq!(sealed.counter, plain.counter);
+        assert_ne!(
+            sealed, plain,
+            "a frame with the ShardSec flag cleared must not land in the bucket \
+             holding opened plaintext shards, or chosen bytes are reconstructed \
+             against genuine plaintext with no AEAD over the result"
+        );
+    }
+
+    #[tokio::test]
+    pub(crate) async fn a_plain_shard_cannot_complete_a_sealed_message() {
+        let pool: SpoolPool = DashMap::new();
+        let sealed_key = SpoolKey {
+            session_hash: [0xDE, 0xAD, 0xBE, 0xEF],
+            epoch: 2,
+            counter: 11,
+            pre_session_src: None,
+            shardsec: true,
+        };
+        let plain_key = SpoolKey {
+            shardsec: false,
+            ..sealed_key
+        };
+        let genuine = padded(b"the exit only dials what the exit allows".to_vec());
+        let forged = padded(b"attacker chosen half of a message!!".to_vec());
+        let genuine_shards = l4_rs::encode(&mut genuine.clone());
+        let forged_shards = l4_rs::encode(&mut forged.clone());
+
+        assert!(assemble(&pool, sealed_key, 0, genuine_shards[0].clone())
+            .await
+            .is_none());
+        assert!(
+            assemble(&pool, plain_key, 1, forged_shards[1].clone())
+                .await
+                .is_none(),
+            "a plain shard must not fill a slot in the sealed bucket"
+        );
+        assert_eq!(
+            assemble(&pool, sealed_key, 2, genuine_shards[2].clone()).await,
+            Some(genuine),
+            "the sealed bucket still assembles from its own two shards"
+        );
     }
 
     #[test]

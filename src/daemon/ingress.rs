@@ -127,14 +127,10 @@ pub(crate) async fn send_tunnel_frame(
         .map(|r| !r.timing_hardened())
         .unwrap_or(true);
     let frame = if compact {
-        net::try_build_gtf_v2_compact_frame(
-            &ctx.header(0, true, net::FLAG_TUNNEL),
-            &framed,
-            &tag,
-        )
-        .unwrap_or_else(|_| {
-            net::build_gtf_v2_frame(&ctx.header(0, true, net::FLAG_TUNNEL), &framed, &tag)
-        })
+        net::try_build_gtf_v2_compact_frame(&ctx.header(0, true, net::FLAG_TUNNEL), &framed, &tag)
+            .unwrap_or_else(|_| {
+                net::build_gtf_v2_frame(&ctx.header(0, true, net::FLAG_TUNNEL), &framed, &tag)
+            })
     } else {
         net::build_gtf_v2_frame(&ctx.header(0, true, net::FLAG_TUNNEL), &framed, &tag)
     };
@@ -227,6 +223,50 @@ pub(crate) struct RxContext {
 }
 
 impl RxContext {
+    /// Open a sealed carrier under the session that owns it, **without** committing
+    /// ratchet state.
+    ///
+    /// UTUN and DIFF envelopes travel *inside* the AEAD, so they are only visible
+    /// once a frame has been opened — and handing them to their handlers before
+    /// that meant parsing bytes no key had ever covered. This decides whether a
+    /// handler may see the frame; the frame itself is still delivered unchanged, so
+    /// `handle_pkt` performs the single authoritative open, and the replay
+    /// bookkeeping that goes with it.
+    pub(crate) fn verified_payload(
+        &self,
+        datagram: &[u8],
+        sealed: &[u8],
+        v2: Option<V2FrameMeta>,
+        ctr: u64,
+    ) -> Option<Vec<u8>> {
+        let meta = v2?;
+        let hash = net::parse_session_hash(datagram);
+        for candidate in OpenCtx::snapshot_of(&self.node.sessions)
+            .into_iter()
+            .filter(|candidate| candidate.session_hash == hash)
+        {
+            let Some(sess) = self.node.sessions.get(&candidate.peer_fp) else {
+                continue;
+            };
+            let ours = candidate.role.seal_direction();
+            for direction in [ours.peer_direction(), ours] {
+                let key = match sess.plan_open(meta.epoch, direction, ctr) {
+                    vantablack::ghost::session::ratchet::OpenPlan::Forward { key, .. } => key,
+                    vantablack::ghost::session::ratchet::OpenPlan::Cached { key, .. } => key,
+                    vantablack::ghost::session::ratchet::OpenPlan::Refused => continue,
+                };
+                let mut buf = sealed.to_vec();
+                let aad: &[u8] = if meta.bulk { &[] } else { &meta.tail };
+                if xchacha_open_with_aad(&key, &meta.nonce, meta.epoch, direction, &mut buf, aad)
+                    .is_ok()
+                {
+                    return Some(buf);
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) async fn ingest(&self, datagram: &[u8], src: SocketAddr) {
         if !self.connected.load(Ordering::Relaxed) {
             return;
@@ -247,11 +287,23 @@ impl RxContext {
         let v2 = V2FrameMeta::of(datagram);
         if net::parse_flags(datagram) & net::FLAG_TUNNEL != 0 {
             if let Some(sd) = unframe(net::extract_payload(datagram)) {
-                if super::tunnel::handle(self, &sd, src).await {
-                    return;
-                }
-                if super::diffusion::handle(self, &sd, src).await {
-                    return;
+                // `sd` is still sealed, so a UTUN/DIFF envelope inside it is not
+                // even visible without a key. The handlers used to be given these
+                // bytes directly, so anyone able to set this flag and write
+                // `UTUN`/`DIFF` at offset 0 was parsed as an authenticated peer.
+                // They now run only on a payload that has been opened, and only
+                // when the feature in question is actually on.
+                if super::tunnel::enabled() || super::diffusion::enabled() {
+                    if let Some(plain) = self.verified_payload(datagram, &sd, v2, ctr) {
+                        if let Some(payload) = frame_payload(&plain) {
+                            if super::tunnel::handle(self, payload, src).await {
+                                return;
+                            }
+                            if super::diffusion::handle(self, payload, src).await {
+                                return;
+                            }
+                        }
+                    }
                 }
                 self.deliver(ctr, v2, sd, src, None).await;
             }
@@ -326,11 +378,17 @@ impl RxContext {
             )
             .await
             {
-                if super::tunnel::handle(self, &r, src).await {
-                    return;
-                }
-                if super::diffusion::handle(self, &r, src).await {
-                    return;
+                // Every shard here was opened under its own key before it was
+                // reconstructed, so this plaintext has been authenticated and the
+                // handlers may see it. `frame_payload` is what carries the magic:
+                // the reconstructed message is still length-prefixed.
+                if let Some(payload) = frame_payload(&r) {
+                    if super::tunnel::handle(self, payload, src).await {
+                        return;
+                    }
+                    if super::diffusion::handle(self, payload, src).await {
+                        return;
+                    }
                 }
                 self.deliver(ctr, v2, r, src, Some(net::parse_session_hash(datagram)))
                     .await;
@@ -341,11 +399,19 @@ impl RxContext {
             if std::env::var("GGN_DEBUG_RX").is_ok() {
                 tracing::info!("assembled frame ctr={ctr} si={si} len={}", r.len());
             }
-            if super::tunnel::handle(self, &r, src).await {
-                return;
-            }
-            if super::diffusion::handle(self, &r, src).await {
-                return;
+            // `r` is ciphertext here, so any UTUN/DIFF dispatch must be gated on
+            // an actual open — and skipped entirely when neither feature is on.
+            if super::tunnel::enabled() || super::diffusion::enabled() {
+                if let Some(plain) = self.verified_payload(datagram, &r, v2, ctr) {
+                    if let Some(payload) = frame_payload(&plain) {
+                        if super::tunnel::handle(self, payload, src).await {
+                            return;
+                        }
+                        if super::diffusion::handle(self, payload, src).await {
+                            return;
+                        }
+                    }
+                }
             }
             self.deliver(ctr, v2, r, src, Some(net::parse_session_hash(datagram)))
                 .await;
@@ -446,4 +512,377 @@ pub(crate) fn rx_push(state: &mut RxState, ctr: u64, payload: Vec<u8>) -> Vec<Ve
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::test_support;
+
+    fn peer() -> SocketAddr {
+        "10.0.0.7:41000".parse().expect("test peer address")
+    }
+
+    fn framed(payload: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        v.extend_from_slice(payload);
+        v
+    }
+
+    // ── frame_payload: the gate that decides whether a UTUN/DIFF envelope
+    //    exists at all. It runs only on opened plaintext, so its own framing
+    //    check has to be exact: anything sloppy here is a parser for
+    //    attacker-chosen bytes.
+
+    #[test]
+    fn a_length_prefixed_payload_is_recovered() {
+        assert_eq!(
+            frame_payload(&framed(b"UTUN\x00\x01body")),
+            Some(&b"UTUN\x00\x01body"[..])
+        );
+    }
+
+    #[test]
+    fn a_single_alignment_pad_byte_is_tolerated() {
+        let mut v = framed(b"DIFF");
+        assert_eq!(
+            v.len() % 2,
+            0,
+            "4-byte payload plus a 2-byte prefix is even"
+        );
+        v.push(0);
+        assert_eq!(
+            frame_payload(&v),
+            Some(&b"DIFF"[..]),
+            "one trailing pad byte is legal"
+        );
+    }
+
+    #[test]
+    fn two_extra_bytes_are_not_tolerated() {
+        let mut v = framed(b"DIFF");
+        v.extend_from_slice(&[0, 0]);
+        assert_eq!(
+            frame_payload(&v),
+            None,
+            "only zero or one pad byte may follow a payload"
+        );
+    }
+
+    #[test]
+    fn an_empty_payload_is_framed_and_recovered() {
+        assert_eq!(frame_payload(&[0, 0]), Some(&[][..]));
+    }
+
+    #[test]
+    fn a_buffer_that_cannot_hold_the_prefix_is_refused() {
+        assert_eq!(frame_payload(&[]), None);
+        assert_eq!(frame_payload(&[0]), None);
+    }
+
+    #[test]
+    fn a_declared_length_longer_than_the_buffer_is_refused() {
+        assert_eq!(frame_payload(&[0, 9, b'a', b'b', b'c']), None);
+        assert_eq!(frame_payload(&[0, 9, b'a', b'b', b'c', 0]), None);
+    }
+
+    #[test]
+    fn a_declared_length_shorter_than_the_buffer_is_refused() {
+        assert_eq!(frame_payload(&[0, 1, b'a', b'b', b'c', b'd']), None);
+    }
+
+    #[test]
+    fn raw_magic_at_offset_zero_is_not_a_valid_frame() {
+        // This is what the pre-AEAD dispatch used to look at: the frame body
+        // verbatim. `UTUN` reads as a 0x5554 length prefix, which never matches
+        // the buffer, so a bare magic is not a dispatchable payload.
+        assert_eq!(frame_payload(b"UTUN\x00\x00payload"), None);
+        assert_eq!(frame_payload(b"DIFF"), None);
+    }
+
+    #[test]
+    fn a_sealed_carriers_magic_is_unreachable_without_the_key() {
+        // The §3.2 regression: UTUN/DIFF travel *inside* the AEAD. A sender who
+        // seals a tunnel envelope must produce a wire body in which the magic
+        // does not appear, and from which `frame_payload` cannot recover the
+        // framed plaintext -- that is why dispatch has to happen after an open.
+        let session = Session::new([0x5Au8; 32], "peer-under-test".to_string());
+        let ctx = SealCtx::from_session(&session);
+
+        let inner: &[u8] = b"UTUN\x00\x2aforged-tunnel-header";
+        let mut plain = framed(inner);
+        if !plain.len().is_multiple_of(2) {
+            plain.push(0);
+        }
+        assert_eq!(
+            frame_payload(&plain),
+            Some(inner),
+            "the plaintext is a well-formed tunnel envelope"
+        );
+
+        let mut sealed = plain.clone();
+        xchacha_seal_in_place(&ctx.key, &ctx.nonce, ctx.epoch, ctx.direction, &mut sealed)
+            .expect("sealing an owned buffer cannot fail");
+        assert!(sealed.len() >= plain.len() + 16, "the AEAD tag is appended");
+
+        let wire = &sealed[..sealed.len() - 16];
+        assert!(
+            !wire.windows(4).any(|w| w == b"UTUN"),
+            "the tunnel magic must not survive into the wire body"
+        );
+        assert_ne!(
+            frame_payload(&sealed).map(<[u8]>::to_vec),
+            Some(inner.to_vec()),
+            "the framed plaintext must not be recoverable from the sealed body"
+        );
+    }
+
+    // ── rx_push: the reorder window in front of the exit tunnel.
+
+    fn payloads(v: &[Vec<u8>]) -> Vec<&[u8]> {
+        v.iter().map(|p| p.as_slice()).collect()
+    }
+
+    #[test]
+    fn the_first_datagram_establishes_the_cursor() {
+        let mut st = RxState::default();
+        assert_eq!(
+            payloads(&rx_push(&mut st, 0, b"a".to_vec())),
+            vec![&b"a"[..]]
+        );
+        assert_eq!(st.next, Some(1));
+    }
+
+    #[test]
+    fn a_replayed_counter_is_dropped() {
+        let mut st = RxState::default();
+        assert_eq!(rx_push(&mut st, 4, b"a".to_vec()).len(), 1);
+        assert!(rx_push(&mut st, 4, b"a".to_vec()).is_empty());
+        assert!(rx_push(&mut st, 3, b"old".to_vec()).is_empty());
+    }
+
+    #[test]
+    fn a_late_datagram_releases_the_run_behind_it() {
+        let mut st = RxState::default();
+        rx_push(&mut st, 0, b"a".to_vec());
+        assert!(
+            rx_push(&mut st, 2, b"c".to_vec()).is_empty(),
+            "2 waits for 1"
+        );
+        assert_eq!(
+            payloads(&rx_push(&mut st, 1, b"b".to_vec())),
+            vec![&b"b"[..], &b"c"[..]]
+        );
+        assert_eq!(st.next, Some(3));
+    }
+
+    #[test]
+    fn a_hole_beyond_the_limit_abandons_the_missing_span() {
+        let mut st = RxState::default();
+        rx_push(&mut st, 0, b"a".to_vec());
+        let far = 1 + MAX_REORDER_GAP;
+        assert_eq!(
+            payloads(&rx_push(&mut st, far, b"far".to_vec())),
+            vec![&b"far"[..]],
+            "a gap past the limit must not stall the stream"
+        );
+        assert!(rx_push(&mut st, 1, b"abandoned".to_vec()).is_empty());
+        assert_eq!(st.next, Some(far + 1));
+    }
+
+    #[test]
+    fn a_full_reorder_buffer_releases_everything_it_holds() {
+        let mut st = RxState::default();
+        rx_push(&mut st, 0, b"a".to_vec());
+        let mut released: Vec<Vec<u8>> = Vec::new();
+        for ctr in 2..=(1 + MAX_REORDER_BUF as u64) {
+            released.extend(rx_push(&mut st, ctr, ctr.to_be_bytes().to_vec()));
+        }
+        assert_eq!(
+            released.len(),
+            MAX_REORDER_BUF,
+            "filling the buffer must flush it rather than block"
+        );
+        let expected: Vec<Vec<u8>> = (2..=(1 + MAX_REORDER_BUF as u64))
+            .map(|c| c.to_be_bytes().to_vec())
+            .collect();
+        assert_eq!(
+            released, expected,
+            "the flush preserves ascending counter order"
+        );
+        assert_eq!(st.next, Some(2 + MAX_REORDER_BUF as u64));
+    }
+
+    #[test]
+    fn a_scrambled_arrival_order_still_delivers_in_order() {
+        let mut st = RxState::default();
+        let mut released: Vec<Vec<u8>> = Vec::new();
+        released.extend(rx_push(&mut st, 0, 0u64.to_be_bytes().to_vec()));
+        for ctr in [5u64, 3, 4, 2, 1] {
+            released.extend(rx_push(&mut st, ctr, ctr.to_be_bytes().to_vec()));
+        }
+        let order: Vec<u64> = released
+            .iter()
+            .map(|b| u64::from_be_bytes(b[..8].try_into().expect("8-byte counter")))
+            .collect();
+        assert_eq!(order, vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    // ── small pure helpers shared with the tunnel and session paths.
+
+    #[test]
+    fn the_exit_tunnel_key_pairs_the_session_with_the_stream() {
+        let sh = [0xab, 0xcd, 0x00, 0x01];
+        assert_eq!(exit_tunnel_key(&peer(), &sh, 42), "abcd0001|42");
+        assert_ne!(
+            exit_tunnel_key(&peer(), &sh, 42),
+            exit_tunnel_key(&peer(), &sh, 43),
+            "streams on one session must not share a mailbox"
+        );
+    }
+
+    #[test]
+    fn the_seal_direction_is_the_offered_roles_direction() {
+        assert_eq!(
+            dir_for(SessionRole::Initiator),
+            NonceDirection::InitiatorToResponder
+        );
+        assert_eq!(
+            dir_for(SessionRole::Responder),
+            NonceDirection::ResponderToInitiator
+        );
+    }
+
+    #[test]
+    fn a_destination_is_host_and_port() {
+        for good in ["10.0.0.1:80", "example.com:443", "h:65535", "[::1]:8080"] {
+            assert!(
+                looks_like_dest(good.as_bytes()),
+                "{good} should look like a destination"
+            );
+        }
+        for bad in ["", "host", ":80", "h:65536", "h: 80", "h:"] {
+            assert!(
+                !looks_like_dest(bad.as_bytes()),
+                "{bad:?} should not look like a destination"
+            );
+        }
+    }
+
+    #[test]
+    fn a_destination_hidden_inside_a_stream_or_exitauth_envelope_is_found() {
+        assert!(looks_like_dest(b"STREAM!3!10.0.0.1:80"));
+        assert!(looks_like_dest(b"EXITAUTH!voucher!10.0.0.1:80"));
+        assert!(looks_like_dest(b"STREAM!3!EXITAUTH!voucher!10.0.0.1:80"));
+        assert!(!looks_like_dest(b"STREAM!3"));
+        assert!(!looks_like_dest(b"EXITAUTH!voucher"));
+        assert!(!looks_like_dest(b"STREAM!3!nohostport"));
+    }
+
+    // ── dispatch ordering, end to end through `ingest`.
+    //
+    // The tunnel handler answers a peer it will not serve with a KIND_FAIL
+    // frame, which is sent to the address in the peer table. That makes "was
+    // this frame dispatched?" observable from a socket instead of inferable
+    // from logs, which is what the §3.2 fix actually has to guarantee.
+
+    fn utun_open(stream: u32, target: &str) -> Vec<u8> {
+        let mut v = Vec::with_capacity(10 + target.len());
+        v.extend_from_slice(b"UTUN");
+        v.push(1); // KIND_OPEN
+        v.push(1); // ROLE_REMOTE, which the receiver flips to Local
+        v.extend_from_slice(&stream.to_be_bytes());
+        v.extend_from_slice(target.as_bytes());
+        v
+    }
+
+    /// The tunnel toggle is process-global, so the two tests that flip it must
+    /// not run at the same time — otherwise one clears it while the other is
+    /// mid-ingest and the pair stops proving anything.
+    static TUNNEL_TOGGLE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn next_datagram(sock: &UdpSocket) -> Option<Vec<u8>> {
+        let mut buf = vec![0u8; 4096];
+        let wait = std::time::Duration::from_millis(300);
+        match tokio::time::timeout(wait, sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, _))) => Some(buf[..n].to_vec()),
+            _ => None,
+        }
+    }
+
+    async fn dispatch_fixture() -> (
+        Arc<GhostNode>,
+        Arc<RxContext>,
+        SealCtx,
+        UdpSocket,
+        SocketAddr,
+    ) {
+        let node = test_support::ghost_node().await;
+        let observer = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind an observer socket");
+        let peer_addr = observer.local_addr().expect("observer address");
+
+        // Two mirror sessions over one master key, because that is what a real
+        // peer pair holds: the sealer advances its own send chain, so a session
+        // that sealed a frame can no longer *open* that same counter.
+        let master = [0x7Bu8; 32];
+        let sender = Session::new_with_role(master, "peer-1".to_string(), SessionRole::Initiator);
+        let ctx = SealCtx::from_session(&sender);
+        let receiver = Session::new_with_role(master, "peer-1".to_string(), SessionRole::Responder);
+        node.sessions.insert("peer-1".to_string(), receiver);
+
+        let peers = Arc::new(DashMap::new());
+        peers.insert("peer-1".to_string(), peer_addr);
+        let rx = test_support::rx_ctx(&node, peers);
+        (node, rx, ctx, observer, peer_addr)
+    }
+
+    #[tokio::test]
+    async fn a_sealed_tunnel_envelope_is_dispatched_once_it_opens() {
+        let _serial = TUNNEL_TOGGLE.lock().await;
+        let (_node, rx, ctx, observer, peer_addr) = dispatch_fixture().await;
+        let frame = seal_single(&ctx, &utun_open(7, "10.0.0.1:80"));
+
+        vantablack::ghost::net::universal_tunnel::set_enabled(true);
+        rx.ingest(&frame, peer_addr).await;
+        let reply = next_datagram(&observer).await;
+        vantablack::ghost::net::universal_tunnel::set_enabled(false);
+
+        assert!(
+            reply.is_some(),
+            "a sealed UTUN OPEN must reach the tunnel handler, which answers an \
+             unauthorised peer with a KIND_FAIL frame"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plaintext_tunnel_envelope_is_never_dispatched() {
+        let _serial = TUNNEL_TOGGLE.lock().await;
+        let (_node, rx, ctx, observer, peer_addr) = dispatch_fixture().await;
+        // The pre-fix attack exactly: set FLAG_TUNNEL, put the magic at offset 0
+        // of the frame body, and let a key that never existed vouch for it.
+        let pdu = utun_open(8, "10.0.0.1:80");
+        let frame = net::build_gtf_v2_frame(
+            &ctx.header(0, true, net::FLAG_TUNNEL),
+            &net::frame_shard(&pdu),
+            &[0u8; 16],
+        );
+        assert_eq!(
+            unframe(net::extract_payload(&frame)).as_deref(),
+            Some(&pdu[..]),
+            "the forged frame has to reach the dispatch site, or this proves nothing"
+        );
+
+        vantablack::ghost::net::universal_tunnel::set_enabled(true);
+        rx.ingest(&frame, peer_addr).await;
+        let reply = next_datagram(&observer).await;
+        vantablack::ghost::net::universal_tunnel::set_enabled(false);
+
+        assert!(
+            reply.is_none(),
+            "bytes that no key has covered must never reach the tunnel handler"
+        );
+    }
 }
