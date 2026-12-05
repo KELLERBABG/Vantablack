@@ -129,7 +129,10 @@ class GhostVpnService : VpnService() {
                 .addAddress("10.66.0.$hostByte", 24)
                 .addRoute("10.66.0.0", 24)
                 .addRoute("10.66.0.1", 32)
-                .setMtu(1280)
+                // Must match Rust `vpn::TUN_MTU` (`AndroidTun::mtu()`); the
+                // mesh never fragments a tunnel datagram, so the inner MTU is
+                // the only place a larger segment size can come from.
+                .setMtu(1360)
                 .setBlocking(true)
 
             if (fullTunnel) {

@@ -28,6 +28,28 @@ use vantablack::ghost::v2;
 use vantablack::ghost::v2::{api as v2api, regime as v2regime};
 use vantablack::ghost::GhostNode;
 
+/// Opens a URL in the platform browser.
+///
+/// A separate function so `url` is always used: building the string inline and
+/// spawning inside per-OS `#[cfg]` blocks left `url` unused on Android, which
+/// clippy turned into a warning failure for the `vpn`-only build.
+fn open_url_in_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", url])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux"
+    )))]
+    let _ = url; // no browser on a headless/Android node
+}
+
 pub fn control_port_from_env() -> u16 {
     std::env::var("GHOST_WEB_PORT")
         .or_else(|_| std::env::var("GHOST_METRICS_PORT"))
@@ -536,14 +558,7 @@ pub fn spawn_control_center(
                     tokio::spawn(async move {
                         tokio::time::sleep(tokio::time::Duration::from_millis(600)).await;
                         let url = format!("http://127.0.0.1:{}", mp);
-                        #[cfg(target_os = "windows")]
-                        let _ = std::process::Command::new("cmd")
-                            .args(["/C", "start", &url])
-                            .spawn();
-                        #[cfg(target_os = "macos")]
-                        let _ = std::process::Command::new("open").arg(&url).spawn();
-                        #[cfg(target_os = "linux")]
-                        let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+                        open_url_in_browser(&url);
                     });
                 }
                 loop {

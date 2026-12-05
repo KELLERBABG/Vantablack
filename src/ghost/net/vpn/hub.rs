@@ -60,6 +60,8 @@ pub struct VpnHub {
     stats_out: AtomicU32,
     reader_idle_limit: Duration,
     stats_dropped: AtomicU32,
+    /// Bounded (LRU, hard-capped) DNS answer cache for the hub's DNS path.
+    pub dns: super::dns_cache::DnsCache,
 }
 
 impl VpnHub {
@@ -107,6 +109,7 @@ impl VpnHub {
             stats_out: AtomicU32::new(0),
             stats_dropped: AtomicU32::new(0),
             reader_idle_limit,
+            dns: super::dns_cache::DnsCache::new(),
         })
     }
 
@@ -325,11 +328,6 @@ impl VpnHub {
                     overlay_port: sport,
                     dst: SocketAddr::from((dst, dport)),
                 };
-                let Some(flow) = self.flows.get_or_create(key.clone()) else {
-                    tracing::warn!(peer = %fp, "UDP flow refused (cap)");
-                    self.stats_dropped.fetch_add(1, Ordering::Relaxed);
-                    return;
-                };
                 let payload_start = ihl + 8;
                 if pkt.len() > payload_start {
                     let udp_payload = pkt[payload_start..].to_vec();
@@ -379,6 +377,29 @@ impl VpnHub {
                             }
                         }
                     }
+
+                    if is_hub_dns || dport == 53 {
+                        // Bounded answer cache: a hit answers here, without
+                        // a WAN round trip and without opening a flow.
+                        if let Some(answer) = self.dns.answer(&udp_payload) {
+                            if let Some(reply_pkt) = build_udp_packet(
+                                IpAddr::V4(dst),
+                                dport,
+                                IpAddr::V4(overlay),
+                                sport,
+                                &answer,
+                            ) {
+                                let _ = self.egress_tx.send((fp.to_string(), reply_pkt));
+                                return;
+                            }
+                        }
+                    }
+
+                    let Some(flow) = self.flows.get_or_create(key.clone()) else {
+                        tracing::warn!(peer = %fp, "UDP flow refused (cap)");
+                        self.stats_dropped.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    };
 
                     let dst_addr = SocketAddr::from((effective_dst, dport));
                     if let Err(e) = flow.socket.send_to(&udp_payload, dst_addr) {
@@ -434,6 +455,13 @@ impl VpnHub {
                                 None
                             };
                             let reply_payload = filtered_dns.as_deref().unwrap_or(&buf[..n]);
+                            if dst_port == 53 {
+                                // Cache exactly what the phone is handed
+                                // (filtered or not); the cache keys it by the
+                                // response's own question section and
+                                // refuses anything but NOERROR answers.
+                                this.dns.store(reply_payload);
+                            }
                             if let Some(ip) = build_udp_packet(
                                 IpAddr::V4(dst_ip),
                                 dst_port,
