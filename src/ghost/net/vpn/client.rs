@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use super::{seal_datagram, OpenOutcome, VpnIngress, TUNNEL_HDR_LEN};
+use super::{seal_datagram, OpenOutcome, VpnIngress};
 
 pub trait MeshSender: Send + Sync {
     fn send_datagram(&self, wire: Vec<u8>);
@@ -93,7 +93,12 @@ pub enum PumpError {
     PacketTooBig(usize),
 }
 
-pub const MAX_IP_PACKET: usize = super::TUNNEL_MAX_PAYLOAD - 16 - TUNNEL_HDR_LEN;
+// A TUN device never hands up more than one MTU-sized IP packet, so that is
+// the limit — not `TUN_MTU - 20`, which silently dropped every full-size
+// segment (MSS + 40 B headers > TUN_MTU - 20 for the clamped MSS) on the
+// client's own send path. The framing budget is asserted in
+// `tests::sealed_tunnel_datagram_fits_a_bulk_frame`.
+pub const MAX_IP_PACKET: usize = super::TUN_MTU as usize;
 
 pub fn seal_from_tun(state: &ClientState, ip_packet: &[u8]) -> Option<Vec<u8>> {
     if ip_packet.len() > MAX_IP_PACKET {
@@ -158,6 +163,7 @@ pub fn open_v2_to_tun(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::TUNNEL_HDR_LEN;
     use crate::ghost::net::vpn::tun::FakeTun;
 
     struct ChanSender(std::sync::mpsc::Sender<Vec<u8>>);
@@ -233,6 +239,31 @@ mod tests {
         let c = ClientState::new("c", [1u8; 32]);
         assert!(seal_from_tun(&c, &vec![0u8; MAX_IP_PACKET + 1]).is_none());
         assert!(seal_from_tun(&c, &vec![0u8; MAX_IP_PACKET]).is_some());
+    }
+
+    #[test]
+    fn sealed_tunnel_datagram_fits_a_bulk_frame() {
+        use crate::ghost::net::{GTF_BULK_SIZE, MAX_BULK_PAYLOAD_LEN, V2_MAX_BULK_PAYLOAD_LEN};
+
+        // The TUN can never hand up more than one MTU-sized IP packet.
+        assert!(crate::ghost::net::vpn::TUN_MTU as usize <= MAX_IP_PACKET);
+
+        let worst = vec![0x45u8; MAX_IP_PACKET];
+        let wire = seal_datagram(&[7u8; 32], 1, 1, &worst);
+        let overhead = TUNNEL_HDR_LEN + 16;
+        assert_eq!(wire.len(), MAX_IP_PACKET + overhead);
+        assert!(
+            wire.len() <= V2_MAX_BULK_PAYLOAD_LEN,
+            "sealed datagram ({} B) must fit a GTF v2 bulk payload ({V2_MAX_BULK_PAYLOAD_LEN} B) — \
+             anything larger would fragment the tunnel",
+            wire.len()
+        );
+        assert!(
+            wire.len() <= MAX_BULK_PAYLOAD_LEN,
+            "sealed datagram ({} B) must fit a GTF v1 bulk payload ({MAX_BULK_PAYLOAD_LEN} B)",
+            wire.len()
+        );
+        assert!(GTF_BULK_SIZE >= wire.len());
     }
 }
 

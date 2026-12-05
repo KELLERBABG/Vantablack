@@ -11,6 +11,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.8.16] — 2026-12-05
+
+Core-only release: no new features, no protocol change. Every invariant above
+still holds — the changes are in the hot path, the framing budget and the tests.
+
+- **Hub netstack: event wakeups instead of 1 ms polling (`src/ghost/net/vpn/netstack.rs`):**
+  - The driver thread slept in a 1 ms `sleep` loop capped at 2 ms per poll; an idle tunnel burned
+    wakeups continuously and small packets paid 1–2 ms of polling jitter. The driver now waits on an
+    edge (`Wake`: `Condvar` + sticky flag) that `try_feed()` notifies per fed packet and `shutdown()`
+    notifies on teardown, with `poll_delay()` (capped at 50 ms) as the only timer wait.
+  - A LAN reader blocked on a full `lan_in_tx` now waits for the driver's drain edge instead of
+    retrying `try_send` in a 1 ms sleep loop (50 retries per read).
+  - `SOCK_BUF` 512 KiB → 1 MiB: 512 KiB was the ~76 Mbps bandwidth-delay product at the measured
+    54 ms Frankfurt RTT, i.e. it throttled below the measured 75 Mbps uplink.
+  - `VirtualDevice` advertises `TUN_MTU` instead of a hardcoded 1280.
+  - New gates: `wake_is_edge_triggered_and_sticky`, `wake_releases_a_blocked_waiter_fast`.
+- **Overlay MTU 1280 → 1360 (`src/ghost/net/vpn/mod.rs`, `client.rs`, `AndroidTun::mtu`,
+  `GhostVpnService.kt`):**
+  - A sealed tunnel datagram is `IP packet + 36 B`; at 1360 it is ≤ 1396 B, inside both GTF bulk
+    payload caps (1418 B v2 / 1446 B v1), so the mesh still never fragments a tunnel packet.
+  - `MAX_IP_PACKET` was `TUN_MTU - 20`, which silently dropped every full-size inner segment
+    (MSS + 40 B headers = 1280 B > 1260 B) on the client's own send path. It is now `TUN_MTU`.
+  - New gate: `sealed_tunnel_datagram_fits_a_bulk_frame` asserts the whole budget.
+- **Android data path (`src/ghost/net/vpn/android_jni.rs`):**
+  - The per-frame `alog!` in `receiver_open` is gone (at 75 Mbps it emitted ~6 500 logcat lines
+    per second); frames are counted and summarised every 4096 instead, failures still log.
+  - A hard `send_to` failure on the tunnel socket (WLAN ⇄ 5G switch, restarted exit hub) now triggers
+    an immediate, rate-limited re-handshake instead of waiting for the 30 s silence watchdog.
+- **Bounded DNS answer cache (`src/ghost/net/vpn/dns_cache.rs`, `hub.rs`):**
+  - Answers from the hub's resolver are cached (LRU, hard cap 512 entries × ≤ 1400 B) keyed by the
+    response's own question; served with the caller's transaction ID and TTLs decremented by age,
+    never above the stored TTL and never past the smallest answer TTL (clamped to 300 s).
+  - Only `rcode=0` responses with answers are cached; `OPT`/`TSIG`/`TKEY` pseudo-records keep their
+    flag bits; a hit answers without opening a WAN flow.
+- **Warnings:** `control.rs` opens the browser through `open_url_in_browser(&str)` so `url` is used on
+  every target (the `vpn`-only/Android build warned `unused variable: url`).
+
+---
+
 ## [3.8.9] — 2026-11-29
 
 - **Zero-Config WAN Rendezvous & STUN Port Advertisement (`src/daemon/discovery.rs`, `deploy/worker-bootstrap/`):**

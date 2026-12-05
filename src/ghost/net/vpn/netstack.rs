@@ -25,7 +25,11 @@
 //! - LAN readers pause at TX headroom < 25 %, resume > 75 %. Signalling is
 //!   STATE-based (Condvar around the headroom value) — a reader that starts
 //!   late always sees current truth, never a missed edge.
-//! - Driver sleep capped at `iface.poll_delay()`.
+//! - The driver sleeps until `iface.poll_delay()`, capped at `POLL_CAP_MS`,
+//!   and is woken by an edge ([`Wake`]) the moment a packet is fed or the
+//!   node shuts down — there is no 1 ms polling loop in the packet path.
+//! - A LAN reader blocked on a full `lan_in_tx` waits on [`Wake`], which the
+//!   driver notifies as soon as it drains a chunk from that queue.
 //! - Teardown wakes everything (done-flag Condvar).
 //! - Every channel bounded (sync_channel). SocketSet fixed-size:
 //!   SYN overflow → SYN dropped → client TCP retries (L4 backpressure).
@@ -51,14 +55,26 @@ pub const NAT_ADDR: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 2);
 const LOCAL_PORT_END: u16 = 40000;
 
 const MAX_TCP_SOCKETS: usize = 512;
-const SOCK_BUF: usize = 512 * 1024;
+// 1 MiB per direction is the ~152-Mbps bandwidth-delay product at the 54 ms
+// Frankfurt round trip. 512 KiB capped every flow at ~76 Mbps — below the
+// measured 75 Mbps 5G uplink, so the socket rings throttled real bulk
+// transfers instead of the wire. Memory stays bounded: 512 sockets x 2 x 1 MiB
+// is a hard ceiling, and a flow only gets the rings once it is created.
+const SOCK_BUF: usize = 1024 * 1024;
 const RX_QUEUE: usize = 2048;
 const TX_QUEUE: usize = 2048;
 const FLOW_QUEUE: usize = 512;
 const S2C_PENDING_CAP: usize = 512;
 const PAUSE_AT: f64 = 0.25;
 const RESUME_AT: f64 = 0.75;
-const POLL_CAP_MS: u64 = 2;
+// The driver is edge-woken on every fed packet and on shutdown, so this only
+// bounds how long a purely timer-driven poll (retransmit / delayed ACK) can
+// wait. It used to be 2 ms with a 1 ms sleep loop underneath, which burned a
+// core's worth of wakeups per second for latency the event already provides.
+const POLL_CAP_MS: u64 = 50;
+// Safety net for the channel-space event: if the driver never drains (stuck
+// underneath), the reader re-checks instead of sleeping forever.
+const SPACE_WAIT: Duration = Duration::from_millis(250);
 const FLOW_IDLE: Duration = Duration::from_secs(300);
 
 pub struct Headroom {
@@ -89,6 +105,65 @@ impl Headroom {
 }
 
 const WAKE_LATENCY: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Edge-triggered wakeup for the single synchronous driver thread.
+///
+/// The driver has to sleep when smoltcp has nothing to do, but it must not
+/// poll: every packet fed from the mesh, every drained chunk and every
+/// shutdown notifies this edge, so the `Condvar` wait returns immediately
+/// instead of after a fixed sleep. The flag is sticky (notify before wait is
+/// never lost), which is what makes this safe without a generation counter.
+pub struct Wake {
+    pending: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Default for Wake {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Wake {
+    pub fn new() -> Self {
+        Self {
+            pending: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub fn notify(&self) {
+        *self.pending.lock() = true;
+        self.cv.notify_all();
+    }
+
+    /// Waits up to `max` for a notify or for teardown; `true` when woken by a
+    /// notify (the flag is consumed), `false` on timeout or shutdown.
+    pub fn wait(&self, max: Duration, done: &Done) -> bool {
+        let mut g = self.pending.lock();
+        if *g {
+            *g = false;
+            return true;
+        }
+        let deadline = Instant::now() + max;
+        loop {
+            if done.is_set() {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            if self.cv.wait_for(&mut g, deadline - now).timed_out() && !*g {
+                return false;
+            }
+            if *g {
+                *g = false;
+                return true;
+            }
+        }
+    }
+}
 
 pub struct Done {
     v: Mutex<bool>,
@@ -154,6 +229,7 @@ pub struct Netstack {
     out_rx: Mutex<mpsc::Receiver<Vec<u8>>>,
     stats: Arc<DriverStats>,
     stop: Arc<Done>,
+    wake: Arc<Wake>,
     join: std::thread::JoinHandle<()>,
 }
 
@@ -169,12 +245,14 @@ impl Netstack {
         let (tx_q, out_rx) = mpsc::sync_channel::<Vec<u8>>(TX_QUEUE);
         let stats = Arc::new(DriverStats::default());
         let stop = Arc::new(Done::new());
+        let wake = Arc::new(Wake::new());
         let join = std::thread::Builder::new()
             .name("ggn-netstack".into())
             .spawn({
                 let stats = Arc::clone(&stats);
                 let stop = Arc::clone(&stop);
-                move || driver_loop(rx_q, tx_q, stats, stop, rotator)
+                let wake = Arc::clone(&wake);
+                move || driver_loop(rx_q, tx_q, stats, stop, wake, rotator)
             })
             .expect("spawn netstack thread");
         Self {
@@ -182,6 +260,7 @@ impl Netstack {
             out_rx: Mutex::new(out_rx),
             stats,
             stop,
+            wake,
             join,
         }
     }
@@ -193,6 +272,9 @@ impl Netstack {
         match self.rx_tx.try_send(packet) {
             Ok(()) => {
                 self.stats.packets_in.fetch_add(1, Ordering::Relaxed);
+                // Edge, not a poll: the driver may be asleep until its next
+                // timer, and this packet must not wait for it.
+                self.wake.notify();
                 Ok(())
             }
             Err(mpsc::TrySendError::Full(_)) => Err(NetstackError::QueueFull),
@@ -217,6 +299,7 @@ impl Netstack {
 
     pub fn shutdown(self) {
         self.stop.set();
+        self.wake.notify();
         let _ = self.join.join();
     }
 }
@@ -231,6 +314,7 @@ struct Flow {
     stack_out_tx: mpsc::SyncSender<Vec<u8>>,
     stack_out_rx: Option<mpsc::Receiver<Vec<u8>>>,
     headroom: Arc<Headroom>,
+    space: Arc<Wake>,
     done: Arc<Done>,
     spawned: bool,
     paused: bool,
@@ -246,6 +330,7 @@ fn driver_loop(
     tx_q: mpsc::SyncSender<Vec<u8>>,
     stats: Arc<DriverStats>,
     stop: Arc<Done>,
+    wake: Arc<Wake>,
     rotator: Option<Arc<crate::ghost::net::mesh::ExitIpRotator>>,
 ) {
     let reverse: Arc<Mutex<HashMap<u16, Tuple>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -290,6 +375,7 @@ fn driver_loop(
                 let (lan_in_tx, lan_in_rx) = mpsc::sync_channel::<Vec<u8>>(FLOW_QUEUE);
                 let (stack_out_tx, stack_out_rx) = mpsc::sync_channel::<Vec<u8>>(FLOW_QUEUE);
                 let headroom = Arc::new(Headroom::new(1.0));
+                let space = Arc::new(Wake::new());
                 let done = Arc::new(Done::new());
                 entry.insert(Flow {
                     handle: h,
@@ -299,6 +385,7 @@ fn driver_loop(
                     stack_out_tx,
                     stack_out_rx: Some(stack_out_rx),
                     headroom: Arc::clone(&headroom),
+                    space: Arc::clone(&space),
                     done: Arc::clone(&done),
                     spawned: false,
                     paused: false,
@@ -329,18 +416,23 @@ fn driver_loop(
                         f.lan_in_tx.clone(),
                         rx,
                         Arc::clone(&f.headroom),
+                        Arc::clone(&f.space),
                         Arc::clone(&f.done),
                         rotator.clone(),
                     );
                 }
             }
 
+            let mut lan_drained = false;
             while sock.can_send() {
                 let data = if let Some(front) = f.c2s_pending.pop_front() {
                     front
                 } else {
                     match f.lan_in_rx.try_recv() {
-                        Ok(data) => data,
+                        Ok(data) => {
+                            lan_drained = true;
+                            data
+                        }
                         Err(_) => break,
                     }
                 };
@@ -352,6 +444,11 @@ fn driver_loop(
                     f.c2s_pending.push_back(data[n..].to_vec());
                     break; // ring full — window throttles the phone
                 }
+            }
+            if lan_drained {
+                // A LAN reader parked on a full `lan_in_tx` waits for this
+                // edge instead of retrying every millisecond.
+                f.space.notify();
             }
 
             let cap = sock.send_capacity() as f64;
@@ -451,16 +548,11 @@ fn driver_loop(
         if sleep_for.is_zero() || had_work {
             std::thread::yield_now();
         } else {
-            let deadline = Instant::now() + sleep_for;
-            while Instant::now() < deadline {
-                if stop.is_set() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            // Sleep until the timer is due or a packet arrives — whichever is
+            // first. No 1 ms polling: an idle tunnel is actually idle.
+            let _ = wake.wait(sleep_for, &stop);
         }
     }
-    stats.bytes_c2s.fetch_add(0, Ordering::Relaxed);
 }
 
 fn make_listen_socket(sockets: &mut SocketSet<'static>, local_port: u16) -> Option<SocketHandle> {
@@ -511,6 +603,7 @@ fn spawn_proxy(
     lan_in_tx: mpsc::SyncSender<Vec<u8>>,
     stack_out_rx: mpsc::Receiver<Vec<u8>>,
     headroom: Arc<Headroom>,
+    space: Arc<Wake>,
     done: Arc<Done>,
     rotator: Option<Arc<crate::ghost::net::mesh::ExitIpRotator>>,
 ) {
@@ -555,18 +648,20 @@ fn spawn_proxy(
                     match rd.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
+                            let mut chunk = buf[..n].to_vec();
                             let mut sent = false;
-                            for _ in 0..50 {
-                                match lan_in_tx.try_send(buf[..n].to_vec()) {
+                            while !done_r.is_set() {
+                                match lan_in_tx.try_send(chunk) {
                                     Ok(()) => {
                                         sent = true;
                                         break;
                                     }
-                                    Err(mpsc::TrySendError::Full(_)) => {
-                                        if done_r.is_set() {
-                                            break;
-                                        }
-                                        std::thread::sleep(Duration::from_millis(1));
+                                    Err(mpsc::TrySendError::Full(c)) => {
+                                        chunk = c;
+                                        // The driver notifies `space` when it
+                                        // drains this queue; wait for that edge
+                                        // instead of retrying every 1 ms.
+                                        let _ = space.wait(SPACE_WAIT, &done_r);
                                     }
                                     Err(mpsc::TrySendError::Disconnected(_)) => break,
                                 }
@@ -843,7 +938,9 @@ impl smoltcp::phy::Device for VirtualDevice {
     fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
         let mut c = smoltcp::phy::DeviceCapabilities::default();
         c.medium = smoltcp::phy::Medium::Ip;
-        c.max_transmission_unit = 1280;
+        // Same overlay MTU the phone's TUN uses: the stack must never emit a
+        // segment the tunnel framing would have to fragment.
+        c.max_transmission_unit = crate::ghost::net::vpn::TUN_MTU as usize;
         c
     }
 }
@@ -966,6 +1063,49 @@ mod tests {
     }
 
     #[test]
+    fn wake_is_edge_triggered_and_sticky() {
+        let done = Arc::new(Done::new());
+        let wake = Wake::new();
+
+        // A notify that lands before the wait is never lost: the flag is
+        // state, not an edge, so a fast producer cannot miss a foregone wake.
+        wake.notify();
+        assert!(wake.wait(Duration::from_millis(200), &done));
+
+        // ... and it is consumed by exactly one wait, so the driver does not
+        // spin on a stale edge.
+        let start = Instant::now();
+        assert!(!wake.wait(Duration::from_millis(20), &done));
+        assert!(
+            start.elapsed() >= Duration::from_millis(15),
+            "consumed edge must let the wait block until its timeout"
+        );
+    }
+
+    #[test]
+    fn wake_releases_a_blocked_waiter_fast() {
+        let done = Arc::new(Done::new());
+        let wake = Arc::new(Wake::new());
+        let waiter = {
+            let wake = Arc::clone(&wake);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let start = Instant::now();
+                let woken = wake.wait(Duration::from_secs(5), &done);
+                (woken, start.elapsed())
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        wake.notify();
+        let (woken, elapsed) = waiter.join().unwrap();
+        assert!(woken, "a fed packet must wake the driver");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "driver must not sit out its 5 s timeout (waited {elapsed:?})"
+        );
+    }
+
+    #[test]
     fn headroom_and_done_signalling() {
         let done = Arc::new(Done::new());
         let h = Arc::new(Headroom::new(0.1));
@@ -1017,6 +1157,7 @@ mod tests {
             lan_in_tx,
             stack_out_rx,
             Arc::clone(&headroom),
+            Arc::new(Wake::new()),
             Arc::clone(&done),
             None,
         );

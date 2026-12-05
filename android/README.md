@@ -76,8 +76,9 @@ traffic in GTF bulk wire frames (`0x02` tunnel bit).
 
 1. `protect(socket)` **before** the socket sends anything — otherwise the
    core's own mesh traffic loops into the TUN and the tunnel dies instantly.
-2. MTU 1280 (`setMtu`) must match `AndroidTun::mtu()`; the mesh never
-   fragments tunnel packets.
+2. MTU 1360 (`setMtu`) must match `AndroidTun::mtu()` (= `vpn::TUN_MTU`); the
+   mesh never fragments tunnel packets — a sealed tunnel datagram (36 B of
+   overhead) must fit one bulk GTF frame.`cargo test --lib` asserts that budget.
 3. On network change (Wi-Fi → LTE): bind the new socket to the callback's
    `Network`, protect it before connect, and call `start` again — never tear
    down the TUN, the epoch, or the native core.

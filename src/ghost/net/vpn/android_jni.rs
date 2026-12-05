@@ -153,7 +153,7 @@ impl TunDevice for AndroidTun {
     }
 
     fn mtu(&self) -> u16 {
-        1280 // must match VpnService.Builder.setMtu()
+        crate::ghost::net::vpn::TUN_MTU // must match VpnService.Builder.setMtu()
     }
 
     fn shutdown(&self) {
@@ -166,6 +166,10 @@ impl TunDevice for AndroidTun {
 }
 
 const MAGIC: &[u8; 5] = crate::ghost::net::vpn::hub::VPN_PAYLOAD_MAGIC;
+
+/// Data-path frame counter (see `receiver_open`).
+static RX_FRAMES: AtomicU64 = AtomicU64::new(0);
+const RX_LOG_EVERY: u64 = 4096;
 const GHOST_BYE_MAGIC: &[u8] = crate::ghost::net::vpn::hub::GHOST_BYE_MAGIC;
 const GHOST_PEX_MAGIC: &[u8] = b"GHOST_PEX_____";
 const GHOST_KA_MAGIC: &[u8] = b"KA";
@@ -350,13 +354,21 @@ fn receiver_open(
         return None;
     }
     let n = u16::from_be_bytes([decrypted_msg[0], decrypted_msg[1]]) as usize;
-    let payload = decrypted_msg.get(2..2 + n)?;
-    if payload.len() > MAGIC.len() && &payload[..MAGIC.len()] == MAGIC.as_slice() {
-        alog!(
-            "receiver_open: GTF v1 frame decrypted! wire_len={}",
-            payload.len() - MAGIC.len()
-        );
-        Some(payload[MAGIC.len()..].to_vec())
+                    let payload = decrypted_msg.get(2..2 + n)?;
+                if payload.len() > MAGIC.len() && &payload[..MAGIC.len()] == MAGIC.as_slice() {
+                    // No per-packet logcat line here: at the measured 75 Mbps
+                    // this path decrypts ~6 500 frames per second, and a log
+                    // line each starved logd on the device. Count them and
+                    // report periodically instead; failures still log above.
+                    let frames = RX_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+                    if frames % RX_LOG_EVERY == 0 {
+                        alog!(
+                            "receiver_open: {} tunnel frames decrypted (last wire_len={})",
+                            frames,
+                            payload.len() - MAGIC.len()
+                        );
+                    }
+                    Some(payload[MAGIC.len()..].to_vec())
     } else if payload.starts_with(GHOST_BYE_MAGIC) {
         Some(GHOST_BYE_MAGIC.to_vec())
     } else if payload.starts_with(GHOST_PEX_MAGIC) {
@@ -1088,7 +1100,21 @@ pub fn pump_once(core: &mut AndroidCore, buf: &mut [u8]) {
         core.tx_ctr.fetch_add(1, Ordering::Relaxed);
         core.tx_bytes
             .fetch_add(frame.len() as u64, Ordering::Relaxed);
-        let _ = sock.send_to(&frame, hub).or_else(|_| sock.send(&frame));
+        if let Err(e) = sock.send_to(&frame, hub).or_else(|_| sock.send(&frame)) {
+            // A WLAN ⇄ 5G switch or a restarted exit hub invalidates the
+            // socket's local route. Waiting for the 30 s silence watchdog
+            // would strand the user on a dead tunnel; re-handshake now so the
+            // next `scanLan` tick finds a live session. Transient errors are
+            // ignored, and `initiate_nonblocking_handshake` rate-limits the
+            // retry itself (4 s per peer).
+            if !matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ) {
+                alog!("drain_once: tunnel send failed ({e}) — re-handshaking");
+                let _ = initiate_nonblocking_handshake(core, sock, hub);
+            }
+        }
     }
 }
 

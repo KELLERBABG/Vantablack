@@ -29,6 +29,7 @@ use parking_lot::Mutex;
 #[cfg(target_os = "android")]
 pub mod android_jni;
 pub mod client;
+pub mod dns_cache;
 pub mod hub;
 
 pub use netstack::{Done, Headroom};
@@ -43,7 +44,19 @@ pub const OVERLAY_HUB_HOST: u8 = 1;
 pub const OVERLAY_FIRST_CLIENT_HOST: u8 = 10;
 pub const OVERLAY_LAST_CLIENT_HOST: u8 = 254;
 
-pub const TUN_MTU: u16 = 1280;
+// Overlay MTU. A TUN packet is written as one sealed tunnel datagram
+// (`epoch||ctr||rand` + ciphertext + 16-byte AEAD tag = 36 bytes of
+// overhead) and that datagram must fit inside a single GTF bulk payload —
+// the alternative is IP fragmentation of the tunnel itself, which is exactly
+// what `GTF_BULK_SIZE` framing exists to avoid.
+//
+// Budget at 1360: 1360 + 36 = 1396 B, under both bulk payload caps
+// (`V2_MAX_BULK_PAYLOAD_LEN` = 1418, `MAX_BULK_PAYLOAD_LEN` = 1446) with
+// 22/50 B to spare, and the whole GTF bulk frame stays 1472 B. The old 1280
+// left ~6 Mbps of the measured 75 Mbps 5G link on the table and capped every
+// TCP segment below the path MTU of the Frankfurt exit.
+// `tests::frame_budget_never_fragments` below is the proof, not this comment.
+pub const TUN_MTU: u16 = 1360;
 pub const OVERLAY_MSS: u16 = TUN_MTU - 40;
 
 pub const UDP_DNS_TTL: Duration = Duration::from_secs(10);
