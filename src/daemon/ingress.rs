@@ -69,6 +69,20 @@ pub(crate) async fn send_tunnel_frame(
     tunnel_wire: &[u8],
     fallback: Option<&Fallback>,
 ) {
+    let mut payload = Vec::with_capacity(VPN_PAYLOAD_MAGIC.len() + tunnel_wire.len());
+    payload.extend_from_slice(VPN_PAYLOAD_MAGIC);
+    payload.extend_from_slice(tunnel_wire);
+    send_raw_tunnel_envelope(nc, peer_fp, endpoint, &payload, fallback).await;
+}
+
+#[cfg(feature = "vpn")]
+pub(crate) async fn send_raw_tunnel_envelope(
+    nc: &Arc<GhostNode>,
+    peer_fp: &str,
+    endpoint: SocketAddr,
+    payload: &[u8],
+    fallback: Option<&Fallback>,
+) {
     let Some(sess) = nc.sessions.get(peer_fp) else {
         tracing::debug!(peer = %peer_fp, "VPN egress: no session yet — dropped");
         return;
@@ -80,11 +94,9 @@ pub(crate) async fn send_tunnel_frame(
         let dir = sess.role.seal_direction();
         drop(sess);
 
-        let mut payload = VPN_PAYLOAD_MAGIC.to_vec();
-        payload.extend_from_slice(tunnel_wire);
         let mut framed = Vec::with_capacity(2 + payload.len() + 1 + 16);
         framed.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-        framed.extend_from_slice(&payload);
+        framed.extend_from_slice(payload);
         if framed.len() % 2 != 0 {
             framed.push(0);
         }
@@ -109,11 +121,9 @@ pub(crate) async fn send_tunnel_frame(
             "VPN egress: epoch full — ratchet step due"
         );
     }
-    let mut payload = VPN_PAYLOAD_MAGIC.to_vec();
-    payload.extend_from_slice(tunnel_wire);
     let mut framed = Vec::with_capacity(2 + payload.len() + 1 + 16);
     framed.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-    framed.extend_from_slice(&payload);
+    framed.extend_from_slice(payload);
     if framed.len() % 2 != 0 {
         framed.push(0);
     }

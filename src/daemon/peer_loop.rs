@@ -875,6 +875,104 @@ pub(crate) async fn handle_pkt(
                 }
                 return;
             }
+
+            static VPN_RELAY_TABLE: OnceLock<
+                vantablack::ghost::net::vpn::relay_hop::VpnRelayTable,
+            > = OnceLock::new();
+            let relay_table = VPN_RELAY_TABLE
+                .get_or_init(vantablack::ghost::net::vpn::relay_hop::VpnRelayTable::new);
+
+            if framed.starts_with(vantablack::ghost::net::vpn::relay_hop::VPN_HOP_MAGIC) {
+                if let Some(action) =
+                    vantablack::ghost::net::vpn::relay_hop::peel_hop_envelope(framed)
+                {
+                    match action {
+                        vantablack::ghost::net::vpn::relay_hop::HopAction::Forward {
+                            circuit_id,
+                            next_hop,
+                            remaining_hops,
+                            next_envelope,
+                        } => {
+                            let is_new =
+                                relay_table.record_forward(circuit_id, peer_fp.clone(), *src);
+                            if is_new {
+                                tracing::info!(
+                                    circuit_id,
+                                    prev = %src,
+                                    next = %next_hop,
+                                    remaining_hops,
+                                    "VPN multi-hop relay: circuit established"
+                                );
+                            }
+                            let next_fp = peers
+                                .iter()
+                                .find(|e| *e.value() == next_hop || e.value().ip() == next_hop.ip())
+                                .map(|e| e.key().clone());
+                            if let Some(nfp) = next_fp {
+                                send_raw_tunnel_envelope(
+                                    &node,
+                                    &nfp,
+                                    next_hop,
+                                    &next_envelope,
+                                    fallback_state,
+                                )
+                                .await;
+                            } else {
+                                tracing::debug!(
+                                    circuit_id,
+                                    next = %next_hop,
+                                    "VPN multi-hop relay: no session for next hop — dropped"
+                                );
+                            }
+                        }
+                        vantablack::ghost::net::vpn::relay_hop::HopAction::DeliverExit {
+                            circuit_id,
+                            inner_payload,
+                        } => {
+                            let _ = relay_table.record_forward(circuit_id, peer_fp.clone(), *src);
+                            if let Some(VpnMode::Hub(hub)) = vpn_mode {
+                                if let Some(body) =
+                                    inner_payload.strip_prefix(vpn::hub::VPN_PAYLOAD_V2_MAGIC)
+                                {
+                                    hub.handle_tunnel_payload_v2(&peer_fp, sh, body, *src);
+                                } else if let Some(body) =
+                                    inner_payload.strip_prefix(VPN_PAYLOAD_MAGIC)
+                                {
+                                    hub.handle_tunnel_payload(&peer_fp, &key, sh, body, *src);
+                                }
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+
+            if framed.starts_with(vantablack::ghost::net::vpn::relay_hop::VPN_RET_MAGIC) {
+                if let Some((circuit_id, inner_payload)) =
+                    vantablack::ghost::net::vpn::relay_hop::parse_return_envelope(framed)
+                {
+                    if let Some((prev_fp, prev_addr)) = relay_table.lookup_return(circuit_id) {
+                        send_raw_tunnel_envelope(
+                            &node,
+                            &prev_fp,
+                            prev_addr,
+                            framed,
+                            fallback_state,
+                        )
+                        .await;
+                    } else if let Some(VpnMode::Client(client, tun)) = vpn_mode {
+                        let guard = tun.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(body) =
+                            inner_payload.strip_prefix(vpn::hub::VPN_PAYLOAD_V2_MAGIC)
+                        {
+                            let (_ok, _adv) = vpn::client::open_v2_to_tun(client, body, &*guard);
+                        } else if let Some(body) = inner_payload.strip_prefix(VPN_PAYLOAD_MAGIC) {
+                            let (_ok, _adv) = vpn::client::open_to_tun(client, body, &*guard);
+                        }
+                    }
+                }
+                return;
+            }
         }
 
         let is_pq_auth = node

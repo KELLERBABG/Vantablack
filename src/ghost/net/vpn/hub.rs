@@ -62,6 +62,24 @@ pub struct VpnHub {
     stats_dropped: AtomicU32,
     /// Bounded (LRU, hard-capped) DNS answer cache for the hub's DNS path.
     pub dns: super::dns_cache::DnsCache,
+    /// Wakes the async egress pump immediately when UDP/DNS/kernel-TUN replies arrive.
+    pub egress_notify: Arc<tokio::sync::Notify>,
+    /// Optional Linux kernel TUN fastpath (`GHOST_VPN_KERNEL_TUN=1`) bypassing
+    /// userspace `smoltcp` on privileged root VPS hubs for wire-speed forwarding.
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    kernel_tun: Option<Arc<super::tun::UnixTun>>,
+}
+
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+fn kernel_tun_requested() -> bool {
+    matches!(
+        std::env::var("GHOST_VPN_KERNEL_TUN")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 impl VpnHub {
@@ -93,7 +111,32 @@ impl VpnHub {
     ) -> Arc<Self> {
         let netstack = Netstack::start_with_rotator(rotator);
         let (tx, rx) = std::sync::mpsc::sync_channel::<(String, Vec<u8>)>(4096);
-        Arc::new(Self {
+        let egress_notify = Arc::new(tokio::sync::Notify::new());
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        let kernel_tun = if kernel_tun_requested() {
+            match super::tun::UnixTun::new_with_addr("vbhub0", cfg.hub_overlay, 24, super::TUN_MTU)
+            {
+                Ok(t) => {
+                    tracing::warn!(
+                        dev = "vbhub0",
+                        overlay = %cfg.hub_overlay,
+                        mtu = super::TUN_MTU,
+                        "VPN hub: Linux kernel-TUN fastpath ACTIVE (bypassing smoltcp)"
+                    );
+                    Some(Arc::new(t))
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "VPN hub: GHOST_VPN_KERNEL_TUN=1 failed to open vbhub0 — falling back to smoltcp"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let hub = Arc::new(Self {
             cfg,
             leases: LeaseTable::new(),
             flows,
@@ -110,7 +153,49 @@ impl VpnHub {
             stats_dropped: AtomicU32::new(0),
             reader_idle_limit,
             dns: super::dns_cache::DnsCache::new(),
-        })
+            egress_notify,
+            #[cfg(all(target_os = "linux", not(target_os = "android")))]
+            kernel_tun,
+        });
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        if let Some(ktun) = hub.kernel_tun.clone() {
+            let hub_r = Arc::clone(&hub);
+            let _ = std::thread::Builder::new()
+                .name("ggn-hub-ktun".into())
+                .spawn(move || {
+                    let mut buf = vec![0u8; 2048];
+                    loop {
+                        match ktun.read_packet_shared(&mut buf) {
+                            Ok(n) if n >= 20 && (buf[0] >> 4) == 4 => {
+                                let dst = Ipv4Addr::new(buf[16], buf[17], buf[18], buf[19]);
+                                let fp = match hub_r.leases.fingerprint_for_ip(dst) {
+                                    Some(f) => f,
+                                    None => {
+                                        let sessions = hub_r.sessions.lock();
+                                        if sessions.len() == 1 {
+                                            sessions.keys().next().unwrap().clone()
+                                        } else {
+                                            continue;
+                                        }
+                                    }
+                                };
+                                if hub_r.egress_tx.try_send((fp, buf[..n].to_vec())).is_ok() {
+                                    hub_r.egress_notify.notify_one();
+                                } else {
+                                    hub_r.stats_dropped.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "VPN hub: kernel-TUN reader exited");
+                                break;
+                            }
+                        }
+                    }
+                });
+        }
+        hub
     }
 
     pub fn on_handshake(&self, fp: &str, endpoint: SocketAddr) {
@@ -310,6 +395,14 @@ impl VpnHub {
                         }
                     }
                 }
+                #[cfg(all(target_os = "linux", not(target_os = "android")))]
+                if let Some(ref ktun) = self.kernel_tun {
+                    use super::tun::TunDevice;
+                    if ktun.write_packet(&pkt).is_err() {
+                        self.stats_dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return;
+                }
                 let _ = self.netstack.try_feed(pkt);
             }
             17 => {
@@ -356,6 +449,7 @@ impl VpnHub {
                                         &nx,
                                     ) {
                                         let _ = self.egress_tx.send((fp.to_string(), reply_pkt));
+                                        self.egress_notify.notify_one();
                                         return;
                                     }
                                 }
@@ -373,6 +467,7 @@ impl VpnHub {
                                 &nodata,
                             ) {
                                 let _ = self.egress_tx.send((fp.to_string(), reply_pkt));
+                                self.egress_notify.notify_one();
                                 return;
                             }
                         }
@@ -390,8 +485,20 @@ impl VpnHub {
                                 &answer,
                             ) {
                                 let _ = self.egress_tx.send((fp.to_string(), reply_pkt));
+                                self.egress_notify.notify_one();
                                 return;
                             }
+                        }
+                    }
+
+                    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+                    if !is_hub_dns {
+                        if let Some(ref ktun) = self.kernel_tun {
+                            use super::tun::TunDevice;
+                            if ktun.write_packet(&pkt).is_err() {
+                                self.stats_dropped.fetch_add(1, Ordering::Relaxed);
+                            }
+                            return;
                         }
                     }
 
@@ -421,6 +528,16 @@ impl VpnHub {
                 }
             }
             1 => {
+                #[cfg(all(target_os = "linux", not(target_os = "android")))]
+                if dst != self.cfg.hub_overlay {
+                    if let Some(ref ktun) = self.kernel_tun {
+                        use super::tun::TunDevice;
+                        if ktun.write_packet(&pkt).is_err() {
+                            self.stats_dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return;
+                    }
+                }
                 self.answer_icmp(fp, epoch, &pkt);
             }
             _ => {}
@@ -472,6 +589,7 @@ impl VpnHub {
                                 if replies.send((fp.clone(), ip)).is_err() {
                                     break;
                                 }
+                                this.egress_notify.notify_one();
                             }
                         }
                         Ok(_) => {}
@@ -527,7 +645,20 @@ impl VpnHub {
     }
 
     fn enqueue_to_client(&self, fp: &str, _epoch: u32, ip_packet: Vec<u8>) {
-        let _ = self.egress_tx.try_send((fp.to_string(), ip_packet));
+        if self.egress_tx.try_send((fp.to_string(), ip_packet)).is_ok() {
+            self.egress_notify.notify_one();
+        }
+    }
+
+    pub fn kernel_tun_active(&self) -> bool {
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        {
+            self.kernel_tun.is_some()
+        }
+        #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+        {
+            false
+        }
     }
 
     fn seal_for_client(&self, fp: &str, ip_packet: Vec<u8>) -> Option<Vec<u8>> {

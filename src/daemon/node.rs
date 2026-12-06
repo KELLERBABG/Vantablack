@@ -1812,7 +1812,7 @@ pub(crate) async fn run_node(
                         send_tunnel_frame(&nc, &u.fingerprint, u.endpoint, &u.wire, Some(&fb))
                             .await;
                         sent += 1;
-                        if sent > 64 {
+                        if sent >= 256 {
                             break;
                         } // yield; stay responsive
                     }
@@ -1820,7 +1820,7 @@ pub(crate) async fn run_node(
                         send_tunnel_frame(&nc, &u.fingerprint, u.endpoint, &u.wire, Some(&fb))
                             .await;
                         sent += 1;
-                        if sent > 64 {
+                        if sent >= 256 {
                             break;
                         }
                     }
@@ -1832,7 +1832,13 @@ pub(crate) async fn run_node(
                         last_sweep = std::time::Instant::now();
                     }
                     if sent == 0 {
-                        sleep(Duration::from_millis(2)).await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(2),
+                            hub.egress_notify.notified(),
+                        )
+                        .await;
+                    } else if sent >= 256 {
+                        tokio::task::yield_now().await;
                     }
                 }
             });

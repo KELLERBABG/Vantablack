@@ -29,8 +29,8 @@ class MainActivity : Activity() {
     // The four regimes from `src/ghost/v2/regime.rs`, in ladder order — the
     // same vocabulary `Regime::parse` accepts. The row used to read
     // "Fast / Stealth / Multi-Hop": three names for four regimes.
-    private var currentModeIndex = 2 // 0 = Fast, 1 = Shielded, 2 = Ghost, 3 = VantaBlack
-    private val modes = arrayOf("Fast", "Shielded", "Ghost", "VantaBlack")
+    private var currentModeIndex = 2 // 0 = Fast, 1 = Shielded, 2 = Ghost, 3 = Vantablack
+    private val modes = arrayOf("Fast", "Shielded", "Ghost", "Vantablack")
 
     private lateinit var editRemoteAddr: EditText
     private lateinit var editDnsServer: EditText
@@ -1893,7 +1893,7 @@ class MainActivity : Activity() {
         "Fast" -> "1 hop · direct PQ exit, no cover traffic"
         "Shielded" -> "2 hops · two operators, no anonymity claim"
         "Ghost" -> "3 strict hops · cover + Chronos timing"
-        "VantaBlack" -> "3 hops + ASN diversity · truth ledger"
+        "Vantablack" -> "3 hops + ASN diversity · truth ledger"
         else -> "1 hop · direct PQ exit"
     }
 
