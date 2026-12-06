@@ -1808,17 +1808,46 @@ pub(crate) async fn run_node(
                 let mut last_sweep = std::time::Instant::now();
                 loop {
                     let mut sent = 0;
+                    let relay_tbl = vantablack::ghost::net::vpn::relay_hop::global_relay_table();
                     while let Some(u) = hub.poll_netstack_egress() {
-                        send_tunnel_frame(&nc, &u.fingerprint, u.endpoint, &u.wire, Some(&fb))
-                            .await;
+                        if let Some((cid, rfp, raddr)) =
+                            relay_tbl.lookup_exit_client(&u.fingerprint)
+                        {
+                            let mut inner =
+                                Vec::with_capacity(VPN_PAYLOAD_MAGIC.len() + u.wire.len());
+                            inner.extend_from_slice(VPN_PAYLOAD_MAGIC);
+                            inner.extend_from_slice(&u.wire);
+                            let ret =
+                                vantablack::ghost::net::vpn::relay_hop::build_return_envelope(
+                                    cid, &inner,
+                                );
+                            send_raw_tunnel_envelope(&nc, &rfp, raddr, &ret, Some(&fb)).await;
+                        } else {
+                            send_tunnel_frame(&nc, &u.fingerprint, u.endpoint, &u.wire, Some(&fb))
+                                .await;
+                        }
                         sent += 1;
                         if sent >= 256 {
                             break;
                         } // yield; stay responsive
                     }
                     while let Some(u) = hub.poll_egress() {
-                        send_tunnel_frame(&nc, &u.fingerprint, u.endpoint, &u.wire, Some(&fb))
-                            .await;
+                        if let Some((cid, rfp, raddr)) =
+                            relay_tbl.lookup_exit_client(&u.fingerprint)
+                        {
+                            let mut inner =
+                                Vec::with_capacity(VPN_PAYLOAD_MAGIC.len() + u.wire.len());
+                            inner.extend_from_slice(VPN_PAYLOAD_MAGIC);
+                            inner.extend_from_slice(&u.wire);
+                            let ret =
+                                vantablack::ghost::net::vpn::relay_hop::build_return_envelope(
+                                    cid, &inner,
+                                );
+                            send_raw_tunnel_envelope(&nc, &rfp, raddr, &ret, Some(&fb)).await;
+                        } else {
+                            send_tunnel_frame(&nc, &u.fingerprint, u.endpoint, &u.wire, Some(&fb))
+                                .await;
+                        }
                         sent += 1;
                         if sent >= 256 {
                             break;

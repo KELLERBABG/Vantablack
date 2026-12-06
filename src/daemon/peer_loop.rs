@@ -876,11 +876,7 @@ pub(crate) async fn handle_pkt(
                 return;
             }
 
-            static VPN_RELAY_TABLE: OnceLock<
-                vantablack::ghost::net::vpn::relay_hop::VpnRelayTable,
-            > = OnceLock::new();
-            let relay_table = VPN_RELAY_TABLE
-                .get_or_init(vantablack::ghost::net::vpn::relay_hop::VpnRelayTable::new);
+            let relay_table = vantablack::ghost::net::vpn::relay_hop::global_relay_table();
 
             if framed.starts_with(vantablack::ghost::net::vpn::relay_hop::VPN_HOP_MAGIC) {
                 if let Some(action) =
@@ -931,14 +927,43 @@ pub(crate) async fn handle_pkt(
                         } => {
                             let _ = relay_table.record_forward(circuit_id, peer_fp.clone(), *src);
                             if let Some(VpnMode::Hub(hub)) = vpn_mode {
+                                let (eff_fp, eff_key, eff_sh, gvpn_payload) =
+                                    if let Some((client_sh, rest)) =
+                                        vantablack::ghost::net::vpn::relay_hop::split_e2e_inner(
+                                            inner_payload,
+                                        )
+                                    {
+                                        if let Some(entry) = node
+                                            .sessions
+                                            .iter()
+                                            .find(|s| s.value().session_hash == client_sh)
+                                        {
+                                            (
+                                                entry.key().clone(),
+                                                entry.value().master_key,
+                                                client_sh,
+                                                rest,
+                                            )
+                                        } else {
+                                            return;
+                                        }
+                                    } else {
+                                        (peer_fp.clone(), key, sh, inner_payload)
+                                    };
+                                relay_table.record_exit_client(
+                                    &eff_fp,
+                                    circuit_id,
+                                    peer_fp.clone(),
+                                    *src,
+                                );
                                 if let Some(body) =
-                                    inner_payload.strip_prefix(vpn::hub::VPN_PAYLOAD_V2_MAGIC)
+                                    gvpn_payload.strip_prefix(vpn::hub::VPN_PAYLOAD_V2_MAGIC)
                                 {
-                                    hub.handle_tunnel_payload_v2(&peer_fp, sh, body, *src);
+                                    hub.handle_tunnel_payload_v2(&eff_fp, eff_sh, body, *src);
                                 } else if let Some(body) =
-                                    inner_payload.strip_prefix(VPN_PAYLOAD_MAGIC)
+                                    gvpn_payload.strip_prefix(VPN_PAYLOAD_MAGIC)
                                 {
-                                    hub.handle_tunnel_payload(&peer_fp, &key, sh, body, *src);
+                                    hub.handle_tunnel_payload(&eff_fp, &eff_key, eff_sh, body, *src);
                                 }
                             }
                         }
