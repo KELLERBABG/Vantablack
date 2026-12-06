@@ -1990,6 +1990,47 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_getActiveHub(
     }
 }
 
+/// Name and region of the exit gateway, for the UI: `VB-S [DE-FR]` and
+/// `Germany · Frankfurt`. Deliberately never the address — a UI has no use for
+/// it, and the person holding the phone has less. See `ghost::net::directory`.
+fn exit_gateway_display(core: Option<&AndroidCore>) -> (String, String) {
+    let builtin = crate::ghost::net::directory::builtin();
+    match core {
+        Some(core) if core.session_key.lock().is_some() && is_tunnel_healthy(core) => core
+            .hub_addr
+            .and_then(|a| crate::ghost::net::directory::for_addr(&a.to_string()))
+            .map(|g| (g.name().to_string(), g.region()))
+            .unwrap_or_else(|| (builtin.name().to_string(), builtin.region())),
+        _ => (builtin.name().to_string(), builtin.region()),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_globalghost_net_GhostCore_getActiveHubLabel(
+    env: JNIEnv,
+    _class: JClass,
+    ptr: jlong,
+) -> jstring {
+    let (label, _) = exit_gateway_display(unsafe { (ptr as *const AndroidCore).as_ref() });
+    match env.new_string(&label) {
+        Ok(s) => s.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_globalghost_net_GhostCore_getActiveHubRegion(
+    env: JNIEnv,
+    _class: JClass,
+    ptr: jlong,
+) -> jstring {
+    let (_, region) = exit_gateway_display(unsafe { (ptr as *const AndroidCore).as_ref() });
+    match env.new_string(&region) {
+        Ok(s) => s.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_dev_globalghost_net_GhostCore_getKnownPeers(
     env: JNIEnv,

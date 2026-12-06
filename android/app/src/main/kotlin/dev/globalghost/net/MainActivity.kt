@@ -26,8 +26,11 @@ class MainActivity : Activity() {
     private val QR_SCAN_REQUEST_CODE = 1002
     private var pendingInvite: String? = null
     private var pendingInstallApkFile: java.io.File? = null
-    private var currentModeIndex = 1 // 0 = Fast, 1 = Stealth, 2 = Multi-Hop
-    private val modes = arrayOf("Fast", "Stealth", "Multi-Hop")
+    // The four regimes from `src/ghost/v2/regime.rs`, in ladder order — the
+    // same vocabulary `Regime::parse` accepts. The row used to read
+    // "Fast / Stealth / Multi-Hop": three names for four regimes.
+    private var currentModeIndex = 2 // 0 = Fast, 1 = Shielded, 2 = Ghost, 3 = VantaBlack
+    private val modes = arrayOf("Fast", "Shielded", "Ghost", "VantaBlack")
 
     private lateinit var editRemoteAddr: EditText
     private lateinit var editDnsServer: EditText
@@ -1579,18 +1582,18 @@ class MainActivity : Activity() {
             txtPeersHeader.text = "Linked Devices ($peers)"
 
             val activeExit = GhostVpnService.getActiveExitNode()
+            val exitLabel = GhostVpnService.getActiveExitNodeLabel()
+            val exitRegion = GhostVpnService.getActiveExitNodeRegion()
             val pathStr = GhostVpnService.getConnectionPath()
             if (activeExit == "Ad-Shield") {
                 txtExitValue.text = "Ad-Shield"
                 txtExitSub.text = "Local DNS • $adsBlocked blocked"
                 txtConnPath.text = "Local Ad-Shield DNS"
-            } else if (activeExit.isNotEmpty() && activeExit != "auto") {
-                txtExitValue.text = activeExit
-                txtExitSub.text = pathStr
-                txtConnPath.text = pathStr
             } else {
-                txtExitValue.text = "Auto Mesh"
-                txtExitSub.text = pathStr
+                // Name + region, never the address: `VB-S [DE-FR]` /
+                // `Germany · Frankfurt`.
+                txtExitValue.text = exitLabel
+                txtExitSub.text = if (exitRegion.isNotEmpty()) exitRegion else pathStr
                 txtConnPath.text = pathStr
             }
 
@@ -1887,10 +1890,11 @@ class MainActivity : Activity() {
     }
 
     private fun modeDescription(mode: String): String = when (mode) {
-        "Fast" -> "Fast regime · Direct PQ tunnel, lowest latency"
-        "Stealth" -> "Shielded/Ghost · 576B frames + cover shaping"
-        "Multi-Hop" -> "Vantablack · 3-hop onion + full shaping"
-        else -> "Direct PQ tunnel"
+        "Fast" -> "1 hop · direct PQ exit, no cover traffic"
+        "Shielded" -> "2 hops · two operators, no anonymity claim"
+        "Ghost" -> "3 strict hops · cover + Chronos timing"
+        "VantaBlack" -> "3 hops + ASN diversity · truth ledger"
+        else -> "1 hop · direct PQ exit"
     }
 
     private fun renderVantablackQrBitmap(uri: String, sizePx: Int): android.graphics.Bitmap {

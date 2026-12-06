@@ -66,6 +66,12 @@ object GhostCore {
     /** Return the currently active exit hub endpoint ("ip:port"), or "" if none. */
     external fun getActiveHub(ptr: Long): String
 
+    /** Display name of the exit gateway, e.g. "VB-S [DE-FR]" — never an address. */
+    external fun getActiveHubLabel(ptr: Long): String
+
+    /** Region of the exit gateway, e.g. "Germany · Frankfurt" — never an address. */
+    external fun getActiveHubRegion(ptr: Long): String
+
     /** Return comma-separated list of all authenticated peer endpoints ("ip:port,..."). */
     external fun getKnownPeers(ptr: Long): String
 
