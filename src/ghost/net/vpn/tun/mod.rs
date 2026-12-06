@@ -273,6 +273,15 @@ mod unixtun {
 
     impl UnixTun {
         pub fn new(name: &str) -> std::io::Result<Self> {
+            Self::new_with_addr(name, Ipv4Addr::new(10, 66, 0, 10), 24, DEFAULT_MTU)
+        }
+
+        pub fn new_with_addr(
+            name: &str,
+            addr: Ipv4Addr,
+            prefix: u8,
+            mtu: u16,
+        ) -> std::io::Result<Self> {
             let path = CString::new("/dev/net/tun").unwrap();
             let fd = unsafe { open(path.as_ptr(), 2) };
             if fd < 0 {
@@ -280,7 +289,8 @@ mod unixtun {
             }
             let mut ifr = [0u8; 40];
             let bytes = name.as_bytes();
-            ifr[..bytes.len()].copy_from_slice(bytes);
+            let copy_len = bytes.len().min(15);
+            ifr[..copy_len].copy_from_slice(&bytes[..copy_len]);
             let flags = IFF_TUN | IFF_NO_PI;
             ifr[16] = flags as u8;
             ifr[17] = (flags >> 8) as u8;
@@ -289,11 +299,13 @@ mod unixtun {
                 unsafe { close(fd) };
                 return Err(std::io::Error::last_os_error());
             }
+            let cidr = format!("{addr}/{prefix}");
+            let mtu_s = mtu.to_string();
             let _ = std::process::Command::new("ip")
-                .args(["addr", "add", "10.66.0.10/24", "dev", name])
+                .args(["addr", "replace", &cidr, "dev", name])
                 .status();
             let _ = std::process::Command::new("ip")
-                .args(["link", "set", "dev", name, "up"])
+                .args(["link", "set", "dev", name, "mtu", &mtu_s, "txqueuelen", "2048", "up"])
                 .status();
             Ok(Self {
                 fd,
@@ -301,10 +313,8 @@ mod unixtun {
                 running: Arc::new(AtomicBool::new(true)),
             })
         }
-    }
 
-    impl TunDevice for UnixTun {
-        fn read_packet(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        pub fn read_packet_shared(&self, buf: &mut [u8]) -> std::io::Result<usize> {
             unsafe fn read_raw(fd: i32, buf: *mut u8, len: usize) -> isize {
                 extern "C" {
                     fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
@@ -317,6 +327,12 @@ mod unixtun {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(n as usize)
+        }
+    }
+
+    impl TunDevice for UnixTun {
+        fn read_packet(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.read_packet_shared(buf)
         }
 
         fn write_packet(&self, buf: &[u8]) -> std::io::Result<usize> {

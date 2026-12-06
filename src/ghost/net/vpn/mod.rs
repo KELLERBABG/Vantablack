@@ -34,6 +34,7 @@ pub mod hub;
 
 pub use netstack::{Done, Headroom};
 pub mod netstack;
+pub mod relay_hop;
 pub mod tun;
 
 use crate::ghost::layers::l6_session;

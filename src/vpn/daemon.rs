@@ -55,10 +55,16 @@ pub fn vpn_export(mode: &Option<VpnMode>) -> (&'static str, String, serde_json::
                 m.udp_flows,
                 m.counter_headroom_min,
             );
+            let datapath = if h.kernel_tun_active() {
+                "kernel_tun"
+            } else {
+                "smoltcp"
+            };
             (
                 "hub",
                 prom,
                 serde_json::json!({
+                    "datapath": datapath,
                     "leases": m.leases,
                     "tcp_flows": m.tcp_flows,
                     "udp_flows": m.udp_flows,

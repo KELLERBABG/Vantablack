@@ -741,24 +741,24 @@
     // — three names for four regimes, none of which the core parses. The UI
     // now speaks the regime vocabulary itself, and `POST /api/mode` receives
     // `fast|shielded|ghost|vantablack` (what `Regime::parse` accepts).
-    const REGIMES = ['Fast', 'Shielded', 'Ghost', 'VantaBlack'];
+    const REGIMES = ['Fast', 'Shielded', 'Ghost', 'Vantablack'];
     const REGIME_TIPS = {
       Fast: 'Fast regime: one hop, direct PQ exit (X25519 + ML-KEM-768), no cover traffic',
       Shielded: 'Shielded regime: two hops across two operators, still no anonymity claim',
       Ghost: 'Ghost regime: three strict hops, cover traffic + Chronos timing',
-      VantaBlack: 'Vantablack regime: three strict hops with ASN diversity and a live truth ledger'
+      Vantablack: 'Vantablack regime: three strict hops with ASN diversity and a live truth ledger'
     };
     const REGIME_SUBS = {
       Fast: 'Fast regime · 1 hop · direct PQ exit',
       Shielded: 'Shielded regime · 2 hops · two operators',
       Ghost: 'Ghost regime · 3 strict hops · cover + shaping',
-      VantaBlack: 'Vantablack regime · 3 hops + ASN diversity · truth ledger'
+      Vantablack: 'Vantablack regime · 3 hops + ASN diversity · truth ledger'
     };
 
     function modeToBackend(uiMode) {
       if (uiMode === 'Shielded') return 'shielded';
       if (uiMode === 'Ghost') return 'ghost';
-      if (uiMode === 'VantaBlack') return 'vantablack';
+      if (uiMode === 'Vantablack') return 'vantablack';
       return 'fast';
     }
 
@@ -766,7 +766,7 @@
       const m = String(raw || '').toLowerCase();
       if (m === 'fast' || m === 'public' || m === 'direct') return 'Fast';
       if (m === 'shielded' || m === 'stealth') return 'Shielded';
-      if (m === 'vantablack' || m === 'vb' || m === 'paranoid' || m === 'multihop' || m === 'multi-hop') return 'VantaBlack';
+      if (m === 'vantablack' || m === 'vb' || m === 'paranoid' || m === 'multihop' || m === 'multi-hop') return 'Vantablack';
       return 'Ghost';
     }
 
@@ -1296,7 +1296,7 @@
         const verdictText = failCount > 0
           ? `${failCount} protection check(s) failed — inspect details below.`
           : invs.length
-            ? `${passCount} of ${invs.length} protections active · ${invs.length - passCount} activate automatically in Ghost or VantaBlack mode.`
+            ? `${passCount} of ${invs.length} protections active · ${invs.length - passCount} activate automatically in Ghost or Vantablack mode.`
             : 'Checking connection protections...';
         bodyHtml = `
           <div style="display:flex; flex-direction:column; gap:12px;">
