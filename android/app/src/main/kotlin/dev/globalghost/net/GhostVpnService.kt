@@ -132,7 +132,7 @@ class GhostVpnService : VpnService() {
                 // Must match Rust `vpn::TUN_MTU` (`AndroidTun::mtu()`); the
                 // mesh never fragments a tunnel datagram, so the inner MTU is
                 // the only place a larger segment size can come from.
-                .setMtu(1360)
+                .setMtu(1280)
                 .setBlocking(true)
 
             if (fullTunnel) {
