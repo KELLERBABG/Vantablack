@@ -206,6 +206,15 @@ pub fn peer_entry(
     addr: &SocketAddr,
 ) -> serde_json::Value {
     let has_session = nc.sessions.contains_key(fingerprint);
+    let gw = vantablack::ghost::net::directory::for_addr(&addr.to_string());
+    let is_exit = gw.is_some();
+    let role = if is_exit {
+        "Exit Gateway"
+    } else if has_session {
+        "Active Mesh Peer"
+    } else {
+        "Discovered Peer"
+    };
     serde_json::json!({
         "fingerprint": fingerprint,
         "name": settings.device_name(fingerprint),
@@ -215,7 +224,9 @@ pub fn peer_entry(
         "scope": classify_addr_scope(addr),
         "connected": has_session,
         "status": consumer::peer_status(has_session, true),
-        "role": if has_session { "Active Mesh Peer" } else { "Discovered Peer" },
+        "is_exit": is_exit,
+        "exit_label": gw.map(|g| g.label),
+        "role": role,
         "latency_ms": serde_json::Value::Null,
     })
 }
@@ -328,6 +339,15 @@ pub fn build_topology_json(
                         "direct_wan"
                     }
                 });
+            let gw = vantablack::ghost::net::directory::for_addr(&addr.to_string());
+            let is_exit = hint.map(|h| h.is_exit).unwrap_or(false) || gw.is_some();
+            let role = if is_exit {
+                "Exit Gateway"
+            } else if has_session {
+                "Active Mesh Peer"
+            } else {
+                "Discovered Peer"
+            };
             serde_json::json!({
                 "fingerprint": fp,
                 "name": settings.device_name(fp),
@@ -336,9 +356,10 @@ pub fn build_topology_json(
                 "scope": scope,
                 "transport": transport,
                 "connected": has_session,
-                "role": if has_session { "Active Mesh Peer" } else { "Discovered Peer" },
+                "role": role,
                 "rtt_ms": hint.and_then(|h| h.rtt_ms),
-                "is_exit": hint.map(|h| h.is_exit).unwrap_or(false),
+                "is_exit": is_exit,
+                "exit_label": gw.map(|g| g.label),
                 "via_relay_fp": hint.and_then(|h| h.via_relay_fp.clone()),
             })
         })

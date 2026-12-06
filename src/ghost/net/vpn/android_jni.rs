@@ -412,6 +412,8 @@ pub struct AndroidCore {
     pub pinned_peers: Mutex<Vec<std::net::SocketAddr>>,
     pub pending_hs: Mutex<std::collections::HashMap<std::net::SocketAddr, PendingAndroidHs>>,
     pub rx_hs_shards: Mutex<std::collections::HashMap<(std::net::SocketAddr, u32), RxHsShards>>,
+    pub circuit_id: u64,
+    pub multi_hop_logged: AtomicBool,
 }
 
 impl AndroidCore {
@@ -1076,6 +1078,83 @@ pub fn pump_once(core: &mut AndroidCore, buf: &mut [u8]) {
     let session_hash = *core.session_hash.lock();
 
     if let Some(wire) = seal_from_tun(&core.state, &buf[..n]) {
+        let wants_multihop = std::env::var(crate::ghost::v2::regime::REGIME_ENV)
+            .ok()
+            .and_then(|r| crate::ghost::v2::regime::Regime::parse(&r))
+            .map(|r| r.hops().hops() > 1)
+            .unwrap_or(false);
+
+        let multihop_target = if wants_multihop {
+            if let std::net::SocketAddr::V4(hub_v4) = hub {
+                let wanted_relays = std::env::var(crate::ghost::v2::regime::REGIME_ENV)
+                    .ok()
+                    .and_then(|r| crate::ghost::v2::regime::Regime::parse(&r))
+                    .map(|r| (r.hops().hops() as usize).saturating_sub(1))
+                    .unwrap_or(1);
+                let kp = core.known_peers.lock();
+                let mut relays: Vec<(std::net::SocketAddrV4, [u8; 32], [u8; 4])> = kp
+                    .iter()
+                    .filter_map(|(&addr, &(rk, rsh))| match addr {
+                        std::net::SocketAddr::V4(v4) if v4.ip() != hub_v4.ip() => {
+                            Some((v4, rk, rsh))
+                        }
+                        _ => None,
+                    })
+                    .take(wanted_relays)
+                    .collect();
+                if relays.is_empty() {
+                    None
+                } else {
+                    let (first_v4, first_key, first_sh) = relays.remove(0);
+                    let mut hops_after_first: Vec<std::net::SocketAddrV4> =
+                        relays.into_iter().map(|(a, _, _)| a).collect();
+                    hops_after_first.push(hub_v4);
+                    Some((first_v4, first_key, first_sh, hops_after_first))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((first_v4, first_key, first_sh, hops_after_first)) = multihop_target {
+            let mut gvpn_payload = Vec::with_capacity(MAGIC.len() + wire.len());
+            gvpn_payload.extend_from_slice(MAGIC);
+            gvpn_payload.extend_from_slice(&wire);
+            if let Some(env) = crate::ghost::net::vpn::relay_hop::build_e2e_hop_envelope(
+                core.circuit_id,
+                &hops_after_first,
+                session_hash,
+                &gvpn_payload,
+            ) {
+                let ctr = core.tx_seq.fetch_add(1, Ordering::Relaxed) as u64;
+                let frame = control_frame(
+                    &first_key,
+                    first_sh,
+                    0,
+                    ctr,
+                    NonceDirection::InitiatorToResponder,
+                    &env,
+                );
+                if !core.multi_hop_logged.swap(true, Ordering::Relaxed) {
+                    alog!(
+                        "pump_once: multi-hop GHOP1 active via {} -> {:?} ({} hops)",
+                        first_v4,
+                        hops_after_first,
+                        hops_after_first.len() + 1
+                    );
+                }
+                core.tx_ctr.fetch_add(1, Ordering::Relaxed);
+                core.tx_bytes
+                    .fetch_add(frame.len() as u64, Ordering::Relaxed);
+                let _ = sock
+                    .send_to(&frame, std::net::SocketAddr::V4(first_v4))
+                    .or_else(|_| sock.send(&frame));
+                return;
+            }
+        }
+
         let (epoch, ctr, seal_key) = {
             let mut rg = core.ratchet.lock();
             if let Some(r) = rg.as_mut() {
@@ -1329,6 +1408,22 @@ pub fn drain_once(core: &mut AndroidCore, buf: &mut [u8]) -> bool {
                         );
                         return false;
                     }
+                    if let Some((_cid, inner)) =
+                        crate::ghost::net::vpn::relay_hop::parse_return_envelope(&wire)
+                    {
+                        if let Some(gvpn_body) = inner.strip_prefix(MAGIC) {
+                            if let Some(tun) = core.tun.as_mut() {
+                                let (accepted, _adv) =
+                                    open_to_tun(&core.state, gvpn_body, tun);
+                                if accepted {
+                                    core.rx_ctr.fetch_add(1, Ordering::Relaxed);
+                                    core.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                                    return true;
+                                }
+                            }
+                        }
+                        return false;
+                    }
                 }
             }
         }
@@ -1493,6 +1588,8 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_init(
         pinned_peers: Mutex::new(Vec::new()),
         pending_hs: Mutex::new(std::collections::HashMap::new()),
         rx_hs_shards: Mutex::new(std::collections::HashMap::new()),
+        circuit_id: rand::random::<u64>() | 1,
+        multi_hop_logged: AtomicBool::new(false),
     });
     Box::into_raw(core) as jlong
 }

@@ -1037,22 +1037,26 @@ pub fn render_qr_svg(text: &str) -> Result<String, String> {
             {
                 end = end.saturating_add(1);
             }
-            let x = c.saturating_add(quiet) as f32 + 0.08;
-            let y = r.saturating_add(quiet) as f32 + 0.12;
-            let w = end.saturating_sub(c).saturating_add(1) as f32 - 0.16;
+            let x = c.saturating_add(quiet);
+            let y = r.saturating_add(quiet);
+            let w = end.saturating_sub(c).saturating_add(1);
             let _ = write!(
                 tracks,
-                "<rect x=\"{x:.2}\" y=\"{y:.2}\" width=\"{w:.2}\" height=\"0.76\" rx=\"0.38\" fill=\"#0C0D0F\"/>"
+                "<rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"1\" fill=\"#0C0D0F\"/>"
             );
             c = end.saturating_add(1);
         }
     }
 
     let finder_eye = |ox: usize, oy: usize| -> String {
-        let cx = ox.saturating_add(quiet) as f32 + 3.5;
-        let cy = oy.saturating_add(quiet) as f32 + 3.5;
+        let x = ox.saturating_add(quiet);
+        let y = oy.saturating_add(quiet);
+        let ix = x.saturating_add(2);
+        let iy = y.saturating_add(2);
         format!(
-            "<circle cx=\"{cx:.1}\" cy=\"{cy:.1}\" r=\"3.05\" fill=\"none\" stroke=\"#0C0D0F\" stroke-width=\"0.92\"/><circle cx=\"{cx:.1}\" cy=\"{cy:.1}\" r=\"1.52\" fill=\"#0C0D0F\"/>"
+            "<rect x=\"{x}\" y=\"{y}\" width=\"7\" height=\"7\" fill=\"#0C0D0F\"/><rect x=\"{}\" y=\"{}\" width=\"5\" height=\"5\" fill=\"#EAE6DC\"/><rect x=\"{ix}\" y=\"{iy}\" width=\"3\" height=\"3\" fill=\"#0C0D0F\"/>",
+            x + 1,
+            y + 1,
         )
     };
     let eyes = format!(
@@ -1228,8 +1232,8 @@ mod tests {
         let cert = root.issue(device(11), "Pixel", 2_000, DEFAULT_CERT_TTL_SECS);
         let svg = render_invite_qr_svg(&root.public_key(), &cert).expect("render fleet QR");
         assert!(svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""));
-        assert!(svg.contains("<circle cx="));
-        assert!(svg.contains("rx=\"0.38\""));
+        assert!(svg.contains("width=\"7\" height=\"7\""));
+        assert!(svg.contains("height=\"1\""));
         assert!(svg.ends_with("</svg>"));
 
         let uri = encode_invite(&root.public_key(), &cert).unwrap();

@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use std::sync::OnceLock;
 
 pub const VPN_HOP_MAGIC: &[u8; 5] = b"GHOP1";
 pub const VPN_RET_MAGIC: &[u8; 5] = b"GRET1";
@@ -62,6 +63,41 @@ pub fn build_return_envelope(circuit_id: u64, inner_payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&circuit_id.to_be_bytes());
     out.extend_from_slice(inner_payload);
     out
+}
+
+/// Build an end-to-end multi-hop VPN envelope (`GHOP1`) carrying the exit
+/// session's 4-byte `client_session_hash` followed by the `GVPN1` payload so
+/// the exit hub can look up the client's E2E session key even when forwarded
+/// through intermediate relays.
+pub fn build_e2e_hop_envelope(
+    circuit_id: u64,
+    hops: &[SocketAddrV4],
+    client_session_hash: [u8; 4],
+    gvpn_payload: &[u8],
+) -> Option<Vec<u8>> {
+    if gvpn_payload.is_empty() {
+        return None;
+    }
+    let mut inner = Vec::with_capacity(4 + gvpn_payload.len());
+    inner.extend_from_slice(&client_session_hash);
+    inner.extend_from_slice(gvpn_payload);
+    build_hop_envelope(circuit_id, hops, &inner)
+}
+
+/// Split an E2E `DeliverExit` payload into `(client_session_hash, gvpn_payload)`.
+pub fn split_e2e_inner(inner_payload: &[u8]) -> Option<([u8; 4], &[u8])> {
+    if inner_payload.len() <= 9 {
+        return None;
+    }
+    let rest = &inner_payload[4..];
+    if rest.starts_with(super::hub::VPN_PAYLOAD_MAGIC)
+        || rest.starts_with(super::hub::VPN_PAYLOAD_V2_MAGIC)
+    {
+        let sh: [u8; 4] = inner_payload[..4].try_into().ok()?;
+        Some((sh, rest))
+    } else {
+        None
+    }
 }
 
 /// Parsed `GHOP1` step.
@@ -140,11 +176,18 @@ pub struct ReturnRoute {
     pub last_seen: Instant,
 }
 
-/// Bounded return-path table for intermediate VPN relay nodes.
+/// Bounded return-path table for intermediate VPN relay nodes and exit hubs.
 pub struct VpnRelayTable {
     circuits: Mutex<HashMap<u64, ReturnRoute>>,
+    exit_clients: Mutex<HashMap<String, (u64, String, SocketAddr, Instant)>>,
     fwd_packets: AtomicU64,
     ret_packets: AtomicU64,
+}
+
+static GLOBAL_RELAY_TABLE: OnceLock<VpnRelayTable> = OnceLock::new();
+
+pub fn global_relay_table() -> &'static VpnRelayTable {
+    GLOBAL_RELAY_TABLE.get_or_init(VpnRelayTable::new)
 }
 
 impl Default for VpnRelayTable {
@@ -157,9 +200,39 @@ impl VpnRelayTable {
     pub fn new() -> Self {
         Self {
             circuits: Mutex::new(HashMap::new()),
+            exit_clients: Mutex::new(HashMap::new()),
             fwd_packets: AtomicU64::new(0),
             ret_packets: AtomicU64::new(0),
         }
+    }
+
+    pub fn record_exit_client(
+        &self,
+        client_fp: &str,
+        circuit_id: u64,
+        relay_fp: String,
+        relay_addr: SocketAddr,
+    ) {
+        let now = Instant::now();
+        let mut map = self.exit_clients.lock();
+        if map.len() >= MAX_VPN_CIRCUITS && !map.contains_key(client_fp) {
+            map.retain(|_, v| now.duration_since(v.3) < CIRCUIT_TTL);
+        }
+        map.insert(
+            client_fp.to_string(),
+            (circuit_id, relay_fp, relay_addr, now),
+        );
+    }
+
+    pub fn lookup_exit_client(&self, client_fp: &str) -> Option<(u64, String, SocketAddr)> {
+        let now = Instant::now();
+        let mut map = self.exit_clients.lock();
+        let entry = map.get(client_fp)?;
+        if now.duration_since(entry.3) >= CIRCUIT_TTL {
+            map.remove(client_fp);
+            return None;
+        }
+        Some((entry.0, entry.1.clone(), entry.2))
     }
 
     /// Record or refresh the upstream return leg for `circuit_id`.
