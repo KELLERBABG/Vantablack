@@ -412,6 +412,7 @@ pub struct AndroidCore {
     pub pinned_peers: Mutex<Vec<std::net::SocketAddr>>,
     pub pending_hs: Mutex<std::collections::HashMap<std::net::SocketAddr, PendingAndroidHs>>,
     pub rx_hs_shards: Mutex<std::collections::HashMap<(std::net::SocketAddr, u32), RxHsShards>>,
+    pub relay_ratchets: Mutex<std::collections::HashMap<std::net::SocketAddr, crate::ghost::session::ratchet::SessionRatchet>>,
     pub circuit_id: u64,
     pub multi_hop_logged: AtomicBool,
 }
@@ -431,6 +432,7 @@ impl AndroidCore {
 
     fn maybe_activate_hub(&mut self, src: std::net::SocketAddr, key: [u8; 32], sh: [u8; 4]) {
         self.known_peers.lock().insert(src, (key, sh));
+        self.relay_ratchets.lock().remove(&src);
         let pinned = *self.pinned_hub.lock();
         let should_switch = if let Some(pin) = pinned {
             // An explicitly configured/selected Exit Hub always takes priority over
@@ -1144,11 +1146,20 @@ pub fn pump_once(core: &mut AndroidCore, buf: &mut [u8]) {
                 session_hash,
                 &gvpn_payload,
             ) {
-                let ctr = core.tx_seq.fetch_add(1, Ordering::Relaxed) as u64;
+                let (epoch, ctr, seal_key) = {
+                    let mut rr = core.relay_ratchets.lock();
+                    let r = rr
+                        .entry(std::net::SocketAddr::V4(first_v4))
+                        .or_insert_with(|| {
+                            crate::ghost::session::ratchet::SessionRatchet::new(first_key)
+                        });
+                    let (c, k) = r.advance_seal(NonceDirection::InitiatorToResponder);
+                    (r.epoch(), c, k)
+                };
                 let frame = control_frame(
-                    &first_key,
+                    &seal_key,
                     first_sh,
-                    0,
+                    epoch,
                     ctr,
                     NonceDirection::InitiatorToResponder,
                     &env,
@@ -1608,6 +1619,7 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_init(
         pinned_peers: Mutex::new(Vec::new()),
         pending_hs: Mutex::new(std::collections::HashMap::new()),
         rx_hs_shards: Mutex::new(std::collections::HashMap::new()),
+        relay_ratchets: Mutex::new(std::collections::HashMap::new()),
         circuit_id: rand::random::<u64>() | 1,
         multi_hop_logged: AtomicBool::new(false),
     });
@@ -1866,6 +1878,24 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_start(
                 core.state.set_key(key);
                 core.state.note_inbound();
                 core.install_session(key, sh);
+            }
+        }
+        if !has_pinned {
+            if let Ok(builtin_hub) =
+                crate::ghost::net::directory::builtin().addr.parse::<std::net::SocketAddr>()
+            {
+                let builtin_hub = canonicalize_addr(builtin_hub);
+                *core.pinned_hub.lock() = Some(builtin_hub);
+                if let Some((key, sh)) = perform_handshake(&sock, builtin_hub, &core.identity) {
+                    core.hub_addr = Some(builtin_hub);
+                    core.known_peers.lock().insert(builtin_hub, (key, sh));
+                    core.state.rotate_epoch();
+                    core.state.set_key(key);
+                    core.state.note_inbound();
+                    core.install_session(key, sh);
+                } else {
+                    core.hub_addr = Some(builtin_hub);
+                }
             }
         }
     }
