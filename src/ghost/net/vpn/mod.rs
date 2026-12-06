@@ -51,13 +51,11 @@ pub const OVERLAY_LAST_CLIENT_HOST: u8 = 254;
 // the alternative is IP fragmentation of the tunnel itself, which is exactly
 // what `GTF_BULK_SIZE` framing exists to avoid.
 //
-// Budget at 1360: 1360 + 36 = 1396 B, under both bulk payload caps
-// (`V2_MAX_BULK_PAYLOAD_LEN` = 1418, `MAX_BULK_PAYLOAD_LEN` = 1446) with
-// 22/50 B to spare, and the whole GTF bulk frame stays 1472 B. The old 1280
-// left ~6 Mbps of the measured 75 Mbps 5G link on the table and capped every
-// TCP segment below the path MTU of the Frankfurt exit.
+// Budget at 1280: 1280 + 36 (GVPN1) + 35 (GHOP1 3-hop + client_sh) + 23 (GTFv2) = 1374 B,
+// under both bulk payload caps (`V2_MAX_BULK_PAYLOAD_LEN` = 1418, `MAX_BULK_PAYLOAD_LEN` = 1446)
+// so both 1-hop Fast and 3-hop Vantablack multi-hop frames fit in a single 1472 B UDP datagram.
 // `tests::frame_budget_never_fragments` below is the proof, not this comment.
-pub const TUN_MTU: u16 = 1360;
+pub const TUN_MTU: u16 = 1280;
 pub const OVERLAY_MSS: u16 = TUN_MTU - 40;
 
 pub const UDP_DNS_TTL: Duration = Duration::from_secs(10);

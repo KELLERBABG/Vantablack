@@ -1093,7 +1093,7 @@ pub fn pump_once(core: &mut AndroidCore, buf: &mut [u8]) {
                     .unwrap_or(1);
                 let has_lan = core.lan_ip.lock().is_some();
                 let kp = core.known_peers.lock();
-                let mut relays: Vec<(std::net::SocketAddrV4, [u8; 32], [u8; 4])> = kp
+                let mut candidates: Vec<(std::net::SocketAddrV4, [u8; 32], [u8; 4])> = kp
                     .iter()
                     .filter_map(|(&addr, &(rk, rsh))| match addr {
                         std::net::SocketAddr::V4(v4)
@@ -1104,8 +1104,20 @@ pub fn pump_once(core: &mut AndroidCore, buf: &mut [u8]) {
                         }
                         _ => None,
                     })
-                    .take(wanted_relays)
                     .collect();
+                // Prefer direct port-443 server relays (e.g. VB-S [GB-LO]) over NATed peers
+                // when on cellular, and LAN peers when on Wi-Fi.
+                candidates.sort_by_key(|(v4, _, _)| {
+                    if has_lan && v4.ip().is_private() {
+                        0u8
+                    } else if v4.port() == 443 {
+                        1u8
+                    } else {
+                        2u8
+                    }
+                });
+                let mut relays: Vec<(std::net::SocketAddrV4, [u8; 32], [u8; 4])> =
+                    candidates.into_iter().take(wanted_relays).collect();
                 if relays.is_empty() {
                     None
                 } else {
@@ -1141,21 +1153,25 @@ pub fn pump_once(core: &mut AndroidCore, buf: &mut [u8]) {
                     NonceDirection::InitiatorToResponder,
                     &env,
                 );
-                if !core.multi_hop_logged.swap(true, Ordering::Relaxed) {
-                    alog!(
-                        "pump_once: multi-hop GHOP1 active via {} -> {:?} ({} hops)",
-                        first_v4,
-                        hops_after_first,
-                        hops_after_first.len() + 1
-                    );
+                if frame.is_empty() {
+                    alog!("pump_once: multi-hop GHOP1 frame exceeded GTF budget (env={})", env.len());
+                } else {
+                    if !core.multi_hop_logged.swap(true, Ordering::Relaxed) {
+                        alog!(
+                            "pump_once: multi-hop GHOP1 active via {} -> {:?} ({} hops)",
+                            first_v4,
+                            hops_after_first,
+                            hops_after_first.len() + 1
+                        );
+                    }
+                    core.tx_ctr.fetch_add(1, Ordering::Relaxed);
+                    core.tx_bytes
+                        .fetch_add(frame.len() as u64, Ordering::Relaxed);
+                    let _ = sock
+                        .send_to(&frame, std::net::SocketAddr::V4(first_v4))
+                        .or_else(|_| sock.send(&frame));
+                    return;
                 }
-                core.tx_ctr.fetch_add(1, Ordering::Relaxed);
-                core.tx_bytes
-                    .fetch_add(frame.len() as u64, Ordering::Relaxed);
-                let _ = sock
-                    .send_to(&frame, std::net::SocketAddr::V4(first_v4))
-                    .or_else(|_| sock.send(&frame));
-                return;
             }
         }
 
