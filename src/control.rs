@@ -1059,6 +1059,18 @@ pub fn spawn_control_center(
                                                 consumer::ROUTE_MODE_SYSTEM_VPN => vpn_available,
                                                 _ => socks_listening,
                                             };
+                                        let exit_gateways: Vec<serde_json::Value> = vantablack::ghost::net::directory::BUILTIN
+                                            .iter()
+                                            .map(|g| {
+                                                // Name and region only: the address never
+                                                // leaves the process towards the UI.
+                                                serde_json::json!({
+                                                    "label": g.name(),
+                                                    "region": g.region(),
+                                                    "builtin": true
+                                                })
+                                            })
+                                            .collect();
                                         let mut body_val = serde_json::json!({
                                             "version": env!("CARGO_PKG_VERSION"),
                                             "connected": is_conn,
@@ -1139,6 +1151,12 @@ pub fn spawn_control_center(
                                             "peers": if pin_ok { serde_json::json!(peer_entries) } else { serde_json::json!([]) },
                                         });
                                         if let Some(obj) = body_val.as_object_mut() {
+                                            // Name and region only, never the address
+                                            // (see `ghost::net::directory`).
+                                            obj.insert(
+                                                "exit_gateways".to_string(),
+                                                serde_json::Value::Array(exit_gateways),
+                                            );
                                             obj.insert(
                                                 "adblock_enabled".to_string(),
                                                 serde_json::json!(

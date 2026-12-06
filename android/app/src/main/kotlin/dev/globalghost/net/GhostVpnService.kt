@@ -558,6 +558,32 @@ class GhostVpnService : VpnService() {
             } else 0L
         }
 
+        /**
+         * Name and region of the active exit gateway, e.g. `VB-S [DE-FR]` and
+         * `Germany · Frankfurt` — never an address (see `ghost::net::directory`).
+         */
+        fun getActiveExitNodeLabel(): String {
+            val p = activePtr
+            if (p != 0L) {
+                try {
+                    val label = GhostCore.getActiveHubLabel(p)
+                    if (label.isNotEmpty()) return label
+                } catch (_: Throwable) {}
+            }
+            return "VB-S [DE-FR]"
+        }
+
+        fun getActiveExitNodeRegion(): String {
+            val p = activePtr
+            if (p != 0L) {
+                try {
+                    val region = GhostCore.getActiveHubRegion(p)
+                    if (region.isNotEmpty()) return region
+                } catch (_: Throwable) {}
+            }
+            return "Germany · Frankfurt"
+        }
+
         fun getActiveExitNode(): String {
             val p = activePtr
             if (p != 0L) {

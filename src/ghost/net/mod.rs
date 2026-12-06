@@ -20,6 +20,7 @@ pub mod consumer;
 #[cfg(feature = "research")]
 pub mod dead_drop;
 pub mod diffusion;
+pub mod directory;
 pub mod discovery;
 pub mod dispatcher;
 pub mod dtn_reconcile;

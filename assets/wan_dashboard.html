@@ -557,7 +557,7 @@
     const STATE = {
       version: '{{VERSION}}',
       connected: false,
-      mode: 'Stealth',
+      mode: 'Ghost',
       cityId: 'zurich',
       sheet: null,             // null | 'qr' | 'devices' | 'settings'
       qrTab: 'phone',          // 'phone' | 'voucher'
@@ -572,6 +572,7 @@
 
       // Live node & invite data
       status: {},
+      exitGateways: [],
       topology: null,
       settings: {},
       anchors: null,
@@ -679,22 +680,37 @@
       }
     }
 
+    // The exit gateway is a *name*, never an address: `VB-S [DE-FR]` plus its
+    // region for the gateway this release is configured with (sent by
+    // `/api/status` as `exit_gateways`, label + region only), and "Mesh exit"
+    // for a peer that is not in that table. A raw `ip:port` on this card told
+    // the person holding the phone nothing and exposed where the box sits.
+    function builtinExitGateway() {
+      const list = Array.isArray(STATE.exitGateways) ? STATE.exitGateways : [];
+      return list.length > 0 ? list[0] : { label: 'VB-S [DE-FR]', region: 'Germany · Frankfurt' };
+    }
+
+    function exitGatewayLabel(pinnedFp) {
+      if (!pinnedFp) {
+        const gw = builtinExitGateway();
+        return gw.label + (gw.region ? ' · ' + gw.region : '');
+      }
+      const peer = STATE.peers.find(p => p.fingerprint === pinnedFp);
+      return (peer && peer.name) || 'Mesh exit';
+    }
+
     function curExitDisplay() {
       const pinned = STATE.continuum.homeExit && STATE.continuum.homeExit.selected;
       if (pinned) {
         const peer = STATE.peers.find(p => p.fingerprint === pinned);
         return {
           id: pinned,
-          title: (peer && peer.name) || pinned.slice(0, 12),
-          sub: (peer && peer.address) ? ('Pinned Exit · ' + peer.address) : 'Pinned Home Exit'
+          title: (peer && peer.name) || 'Mesh exit',
+          sub: 'Pinned exit gateway'
         };
       }
-      const onlineCount = STATE.peers.filter(p => p.connected).length;
-      return {
-        id: 'auto',
-        title: 'Auto Mesh',
-        sub: onlineCount > 0 ? `${onlineCount} peer${onlineCount === 1 ? '' : 's'} online` : 'Adaptive Routing'
-      };
+      const gw = builtinExitGateway();
+      return { id: 'auto', title: gw.label, sub: gw.region || '' };
     }
 
     function dockExitOptions() {
@@ -719,17 +735,39 @@
       return opts.slice(0, 4);
     }
 
+    // The four regimes from `src/ghost/v2/regime.rs`, in the order the
+    // ladder actually climbs. The control center used to show the marketing
+    // row "Fast / Stealth / Multi-Hop" and post `public`/`stealth`/`paranoid`
+    // — three names for four regimes, none of which the core parses. The UI
+    // now speaks the regime vocabulary itself, and `POST /api/mode` receives
+    // `fast|shielded|ghost|vantablack` (what `Regime::parse` accepts).
+    const REGIMES = ['Fast', 'Shielded', 'Ghost', 'VantaBlack'];
+    const REGIME_TIPS = {
+      Fast: 'Fast regime: one hop, direct PQ exit (X25519 + ML-KEM-768), no cover traffic',
+      Shielded: 'Shielded regime: two hops across two operators, still no anonymity claim',
+      Ghost: 'Ghost regime: three strict hops, cover traffic + Chronos timing',
+      VantaBlack: 'Vantablack regime: three strict hops with ASN diversity and a live truth ledger'
+    };
+    const REGIME_SUBS = {
+      Fast: 'Fast regime · 1 hop · direct PQ exit',
+      Shielded: 'Shielded regime · 2 hops · two operators',
+      Ghost: 'Ghost regime · 3 strict hops · cover + shaping',
+      VantaBlack: 'Vantablack regime · 3 hops + ASN diversity · truth ledger'
+    };
+
     function modeToBackend(uiMode) {
-      if (uiMode === 'Fast') return 'public';
-      if (uiMode === 'Multi-Hop') return 'paranoid';
-      return 'stealth';
+      if (uiMode === 'Shielded') return 'shielded';
+      if (uiMode === 'Ghost') return 'ghost';
+      if (uiMode === 'VantaBlack') return 'vantablack';
+      return 'fast';
     }
 
     function backendToUiMode(raw) {
       const m = String(raw || '').toLowerCase();
-      if (m === 'public' || m === 'fast' || m === 'direct') return 'Fast';
-      if (m === 'paranoid' || m === 'multihop' || m === 'multi-hop') return 'Multi-Hop';
-      return 'Stealth';
+      if (m === 'fast' || m === 'public' || m === 'direct') return 'Fast';
+      if (m === 'shielded' || m === 'stealth') return 'Shielded';
+      if (m === 'vantablack' || m === 'vb' || m === 'paranoid' || m === 'multihop' || m === 'multi-hop') return 'VantaBlack';
+      return 'Ghost';
     }
 
     function toggleSwitchHtml(on) {
@@ -1258,7 +1296,7 @@
         const verdictText = failCount > 0
           ? `${failCount} protection check(s) failed — inspect details below.`
           : invs.length
-            ? `${passCount} of ${invs.length} protections active · ${invs.length - passCount} activate automatically in Stealth or Multi-Hop mode.`
+            ? `${passCount} of ${invs.length} protections active · ${invs.length - passCount} activate automatically in Ghost or VantaBlack mode.`
             : 'Checking connection protections...';
         bodyHtml = `
           <div style="display:flex; flex-direction:column; gap:12px;">
@@ -1327,7 +1365,7 @@
                 <span class="setting-title">Exit Gateway &amp; Relay Health</span>
                 ${he.selected ? `<button type="button" class="subtle-pill" data-act="clear-home-exit">Clear Pin</button>` : ''}
               </div>
-              <div class="kv-line"><span class="kv-k">Exit Gateway</span><span class="kv-v">${escapeHtml(he.selected || 'Auto Mesh (Best available)')}</span></div>
+              <div class="kv-line"><span class="kv-k">Exit Gateway</span><span class="kv-v">${escapeHtml(exitGatewayLabel(he.selected))}</span></div>
               <div class="kv-line"><span class="kv-k">Circuit Route</span><span class="kv-v">${escapeHtml((he.planned_circuit && (he.planned_circuit.state + (he.planned_circuit.hops ? ' (' + he.planned_circuit.hops + ' hops)' : ''))) || 'Direct PQ Tunnel')}</span></div>
               <div class="kv-line"><span class="kv-k">Relay Credits (BTCR)</span><span class="kv-v tabular">${escapeHtml(btcr.balance != null ? String(btcr.balance) : (btcr.state || '—'))}</span></div>
               <div class="kv-line"><span class="kv-k">Traffic Pacing (RACS)</span><span class="kv-v tabular">${escapeHtml((racs.cc && racs.cc.cwnd != null) ? ('cwnd ' + racs.cc.cwnd) : (racs.state || '—'))}</span></div>
@@ -1455,22 +1493,12 @@
               </div>
               <div class="flank-value">${escapeHtml(STATE.mode)}</div>
               <div class="mode-pills">
-                ${[
-                  ['Fast', 'Fast regime: direct PQ tunnel (X25519 + ML-KEM-768), lowest latency'],
-                  ['Stealth', 'Shielded / Ghost regime: uniform 576 B frames, RACS cover & Chronos timing'],
-                  ['Multi-Hop', 'Vantablack regime: 3-hop onion routing (Guard → Middle → Exit) + full shaping']
-                ].map(([m, tip]) => `
-                  <button type="button" class="mini-pill ${STATE.mode === m ? 'active' : ''}" data-set-mode="${m}" title="${escapeHtml(tip)}">${m}</button>
+                ${REGIMES.map((m) => `
+                  <button type="button" class="mini-pill ${STATE.mode === m ? 'active' : ''}" data-set-mode="${m}" title="${escapeHtml(REGIME_TIPS[m])}">${m}</button>
                 `).join('')}
               </div>
               <div class="flank-sub" style="margin-top:8px; font-size:11px; color:var(--ivory-muted);">
-                ${escapeHtml(
-                  STATE.mode === 'Fast'
-                    ? 'Fast regime · Direct PQ tunnel, lowest latency'
-                    : STATE.mode === 'Stealth'
-                      ? 'Shielded / Ghost · 576 B frames + RACS cover'
-                      : 'Vantablack · 3-hop onion + full shaping'
-                )}
+                ${escapeHtml(REGIME_SUBS[STATE.mode] || REGIME_SUBS.Ghost)}
               </div>
               <div style="margin-top:8px;">
                 <button type="button" class="subtle-pill tabular" data-act="open-xray" style="font-size:11px; padding:4px 10px;" title="Open Privacy &amp; X-Ray Verification">
@@ -1646,8 +1674,7 @@
     }
 
     async function cycleMode() {
-      const modes = ['Fast', 'Stealth', 'Multi-Hop'];
-      await setModeDirect(modes[(modes.indexOf(STATE.mode) + 1) % modes.length]);
+      await setModeDirect(REGIMES[(REGIMES.indexOf(STATE.mode) + 1) % REGIMES.length]);
     }
 
     async function selectExitOption(exitId) {
@@ -1998,6 +2025,7 @@
         if (data.version) STATE.version = data.version;
         if (typeof data.connected === 'boolean') STATE.connected = data.connected;
         if (data.mode) STATE.mode = backendToUiMode(data.mode);
+        if (Array.isArray(data.exit_gateways)) STATE.exitGateways = data.exit_gateways;
         if (data.pair_uri && !STATE.pairUri) STATE.pairUri = data.pair_uri;
 
         const tp = data.throughput || data.traffic;

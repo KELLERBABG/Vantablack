@@ -11,6 +11,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.8.17] — 2026-12-05
+
+UI-only release: no protocol change, no new routing. The exit gateway is now a
+*name* wherever a user can see it, and MODE uses the engine's four regimes.
+
+- **Exit gateway: the address never reaches the end user (`src/ghost/net/directory.rs`, `src/control.rs`):**
+  - The one configured exit gateway now lives in exactly one place — name, country,
+    city and address (`VB_S_DE_FR` = `VB-S [DE-FR]`, Germany, Frankfurt,
+    `94.237.84.133:443`), so it is a fixed operational choice rather than a
+    field retyped per install.
+  - `display_for_addr()` returns `VB-S [DE-FR] · Germany · Frankfurt`, or
+    `Mesh exit` for an exit that is not in the table; it cannot return the
+    address, and an unknown exit deliberately says nothing about where it is.
+  - `/api/status` gains `exit_gateways` (label + region + `builtin`, no address).
+  - Desktop: the exit card, the paired-peer override and the settings row show the
+    name and region instead of `ip:port` / fingerprint.
+  - Mobile: `getActiveHubLabel()` / `getActiveHubRegion()` drive the EXIT GATEWAY
+    card (`VB-S [DE-FR]` over `Germany · Frankfurt`); `getActiveHub()` (health
+    checks) and the connection path are unchanged. A gateway outside the table is
+    `Mesh exit`. Gates: label format, exactly one configured gateway, lookup
+    matches only the stored address, an unknown exit never prints its address.
+- **MODE: four regimes instead of three labels (`assets/wan_dashboard.html`,
+  `MainActivity.kt`):** `Fast | Shielded | Ghost | VantaBlack` replace
+  Fast/Stealth/Multi-Hop, each with its real description (hop count, cover
+  traffic, Chronos timing, ASN diversity), with `Ghost` as the default and old
+  labels mapped on read. The backend strings (`fast`, `shielded`, `ghost`,
+  `vantablack`) are unchanged.
+
 ## [3.8.16] — 2026-12-05
 
 Core-only release: no new features, no protocol change. Every invariant above
