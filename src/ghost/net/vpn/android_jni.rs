@@ -1091,11 +1091,15 @@ pub fn pump_once(core: &mut AndroidCore, buf: &mut [u8]) {
                     .and_then(|r| crate::ghost::v2::regime::Regime::parse(&r))
                     .map(|r| (r.hops().hops() as usize).saturating_sub(1))
                     .unwrap_or(1);
+                let has_lan = core.lan_ip.lock().is_some();
                 let kp = core.known_peers.lock();
                 let mut relays: Vec<(std::net::SocketAddrV4, [u8; 32], [u8; 4])> = kp
                     .iter()
                     .filter_map(|(&addr, &(rk, rsh))| match addr {
-                        std::net::SocketAddr::V4(v4) if v4.ip() != hub_v4.ip() => {
+                        std::net::SocketAddr::V4(v4)
+                            if v4.ip() != hub_v4.ip()
+                                && (has_lan || !v4.ip().is_private()) =>
+                        {
                             Some((v4, rk, rsh))
                         }
                         _ => None,
@@ -2047,6 +2051,7 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_selectHub(
     let peer = canonicalize_addr(peer);
     *core.pinned_hub.lock() = Some(peer);
     core.hub_addr = Some(peer);
+    core.multi_hop_logged.store(false, Ordering::Relaxed);
     let session = core
         .known_peers
         .lock()
