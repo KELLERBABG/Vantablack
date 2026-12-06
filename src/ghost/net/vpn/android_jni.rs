@@ -301,6 +301,10 @@ fn receiver_open(
                                         && &payload[..MAGIC.len()] == MAGIC.as_slice()
                                     {
                                         return Some(payload[MAGIC.len()..].to_vec());
+                                    } else if payload.starts_with(
+                                        crate::ghost::net::vpn::relay_hop::VPN_RET_MAGIC,
+                                    ) {
+                                        return Some(payload.to_vec());
                                     } else if payload.starts_with(GHOST_BYE_MAGIC) {
                                         return Some(GHOST_BYE_MAGIC.to_vec());
                                     } else if payload.starts_with(GHOST_PEX_MAGIC) {
@@ -369,6 +373,8 @@ fn receiver_open(
                         );
                     }
                     Some(payload[MAGIC.len()..].to_vec())
+    } else if payload.starts_with(crate::ghost::net::vpn::relay_hop::VPN_RET_MAGIC) {
+        Some(payload.to_vec())
     } else if payload.starts_with(GHOST_BYE_MAGIC) {
         Some(GHOST_BYE_MAGIC.to_vec())
     } else if payload.starts_with(GHOST_PEX_MAGIC) {
