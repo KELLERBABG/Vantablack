@@ -60,6 +60,9 @@ pub struct GhostNode {
 impl GhostNode {
     pub async fn new(bind_addr: &str) -> anyhow::Result<Self> {
         let socket = UdpSocket::bind(bind_addr).await?;
+        let sock_ref = socket2::SockRef::from(&socket);
+        let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
+        let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
         let local_addr = socket.local_addr()?.to_string();
         let socket = Arc::new(socket);
 

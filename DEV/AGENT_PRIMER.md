@@ -1,5 +1,6 @@
 # Vantablack (GGN) — Bottom-to-Top Technical Paper & Agent Primer
 
+> **Stand:** `v3.8.23`  
 > **Zielgruppe:** KI-Agenten und Entwickler, die neu in dieses Repository einsteigen.  
 > **Zweck:** Vollständiges Bottom-to-Top-Modell darüber, **wie** Vantablack agiert, **was** es tut, **warum** jede Schicht so entworfen wurde und **was es ausdrücklich nicht kann**.
 
@@ -9,11 +10,11 @@
 
 | Pfad | Rolle |
 |---|---|
-| [Cargo.toml](../Cargo.toml) | Crate `vantablack` (`rlib` + `cdylib` für Android JNI), Binaries `ggn`, `scale_mesh`, `wan_mesh`; Feature-Gates (`default = ["webview", "vpn"]`). |
+| [Cargo.toml](../Cargo.toml) | Crate `vantablack` (`rlib` + `cdylib` für Android JNI), Binaries `ggn`, `scale_mesh`, `wan_mesh`; Feature-Gates (`default = ["webview", "vpn"]`, optional `quic`, `reality-front`, `pq-tls`, `research`), Profile (`release` mit `panic = "abort"`, `bench-transport` mit `panic = "unwind"`). |
 | [src/main.rs](../src/main.rs) | Dünner Prozess-Orchestrator (Bootstrap, CLI/Webview/Tray, Wiring der Daemon-Module). |
 | [src/ghost/mod.rs](../src/ghost/mod.rs) | `GhostNode` und die 11 Protokollschichten (`L0`–`L10`). |
 | [src/daemon/mod.rs](../src/daemon/mod.rs) | Laufzeit-Engine des Daemons (`framing`, `cover`, `discovery`, `peer_loop`, `ratchet`, `bonding`, `dtn`, `tunnel`, `relay_fallback`). |
-| [src/ghost/net/vpn/mod.rs](../src/ghost/net/vpn/mod.rs) | LAN-over-WAN & Exit-VPN (`hub.rs`, `client.rs`, `netstack.rs`, `tun/`, `android_jni.rs`, `apple.rs`). |
+| [src/ghost/net/vpn/mod.rs](../src/ghost/net/vpn/mod.rs) | LAN-over-WAN & Exit-VPN (`hub.rs`, `client.rs`, `netstack.rs`, `relay_hop.rs`, `tun/`, `android_jni.rs`, `apple.rs`). |
 | [src/ghost/v2/regime.rs](../src/ghost/v2/regime.rs) | Die 4 Betriebs-Regimes (`fast`, `shielded`, `ghost`, `vantablack`) und ehrliche Anonymitäts-Schwellen. |
 | [android/app/src/main/kotlin/dev/globalghost/net/GhostCore.kt](../android/app/src/main/kotlin/dev/globalghost/net/GhostCore.kt) | Android-App (`GhostCore.kt`, `GhostVpnService.kt`, `MainActivity.kt`), gebunden über `libvantablack.so`. |
 | [DEV/DORMANT_MODULES.md](DORMANT_MODULES.md) | Inventar der 14 `#[cfg(feature = "research")]`-Module (Tier 1 Wired, Tier 2 Scoped, Tier 3 Unwired). |
@@ -54,12 +55,12 @@ flowchart BT
 - **Was es macht:**
   - **GTF (Ghost Transport Frame, `src/ghost/net/mod.rs`, `src/daemon/framing.rs`):** Einheitliches UDP-Datagramm-Format in zwei Hauptgrößen:
     - **Privacy Frame (`576 B`):** Konstante Paketgröße gegen Längenkorrelation.
-    - **Bulk Frame (`1472 B`, `GTF_BULK_SIZE`):** Max. `1446 B` Payload für hohen Durchsatz (z. B. VPN-Tunnel).
+    - **Bulk Frame (`1472 B`, `GTF_BULK_SIZE`):** Max. `1446 B` Payload (`1418 B` unter GTFv2) für hohen Durchsatz (z. B. VPN-Tunnel); `fast`/`shielded` nutzen zudem kompakte GTFv2-Bulk-Frames (`try_build_gtf_v2_compact_frame`), während 3-Hop-Multi-Hop (`GHOP1`) in reguläre GTFv2-Frames passt.
   - **L3 (`l3_shamir.rs`):** 2-of-3 Shamir Secret Sharing (`ggn split-key` / `join-key`) für Schlüsselaufteilung.
   - **L4 (`l4_rs.rs`):** **Reed-Solomon `(2,1)`** Erasure Coding — teilt kritische Payloads/Handshakes in Shards (`3` Shards für Control/Handshake), sodass Paketverlust geheilt wird.
   - **L5 (`GhostMimic` / `src/daemon/cover.rs`):** Randomisiertes Jitter-Padding (`16..64 B` auf VPN-Frames) und Poisson-verteilter Cover-Traffic (`CoverShapingMode::Adaptive` mit `2.0` Frames/s im aktiven Tail und `0.05` Frames/s im Leerlauf, `Always`, oder `Off`).
   - **L7 (`l7_ldpc.rs`):** Link-Layer LDPC Forward Error Correction.
-  - **Optionale Carrier-Tarnung:** `quic` (MASQUE Datagrams + Streams mit Channel-Binding), `reality-front` (TLS 1.3 Listener mit SNI-Knock und Byte-für-Byte-Splice zu einem Borrowed-Origin für unbekannte Probes), `srtp` (RTP/SRTP-Optik).
+  - **Optionale Carrier-Tarnung:** `quic` (MASQUE Datagrams + Streams mit Channel-Binding), `reality-front` (TLS 1.3 Listener mit SNI-Knock und Byte-für-Byte-Splice zu einem Borrowed-Origin für unbekannte Probes), `pq-tls` (`rustls` mit `aws_lc_rs` + `X25519MLKEM768`), `srtp` (RTP/SRTP-Optik).
 - **Warum:**
   - Klassische VPNs (WireGuard/OpenVPN) haben triviale DPI-Signaturen und feste Handshake-Muster. GTF + L5-Padding + optionale TLS/QUIC/SRTP-Carrier erschweren DPI-Fingerprinting und heilen UDP-Paketverluste auf Mobilfunkstrecken.
 
@@ -97,10 +98,10 @@ Vantablack bietet zwei Egress-Modi (`src/ghost/net/consumer.rs`):
    - Lokale SOCKS5-Proxys (`:1080`–`:1083`, `src/socks.rs`) mit Split-Tunnel-Bypass (`ConsumerSettings::should_bypass`, max. `500` Regeln) und DNS/SNI-Adblock/Shield (`src/ghost/net/adblock.rs`).
 2. **`system_vpn` (Feature `vpn`, Road-Warrior & Mobile):**
    - **Overlay-Netz:** `10.66.0.0/24` (`10.66.0.1` Hub, `10.66.0.10..254` Client-Leases gebunden an Ed25519-Fingerprint).
-   - **MTU `1280`:** Passt inklusive Header in einen einzigen `1472 B`-GTF-Bulk-Frame — keine Mesh-Fragmentierung.
-   - **Wire-Isolation (`GVPN1`):** Eigener XChaCha20-Poly1305 AEAD-Kontext und eigener Counter-Space (`VpnIngress` / `ClientState`).
+   - **MTU `1280` (`OVERLAY_MSS = 1240`):** Budget `1280 + 36 (GVPN1) + 35 (GHOP1 3-hop) + 23 (GTFv2) = 1374 B` — passt sowohl im 1-Hop-`fast`- als auch im 3-Hop-`vantablack`-Modus in einen einzigen `1472 B`-UDP-Datagramm-Frame ohne Fragmentierung.
+   - **Wire-Isolation (`GVPN1`) & Multi-Hop-Relay (`GHOP1` / `GRET1`):** Eigener XChaCha20-Poly1305 AEAD-Kontext und Counter-Space (`VpnIngress` / `ClientState`); im Multi-Hop-Betrieb (`shielded`/`ghost`/`vantablack`, `vpn/relay_hop.rs`) kapseln `GHOP1` (Forward) und `GRET1` (Return) das Paket mit per-Relay `SessionRatchet` über Zwischen-Relays zum Exit-Hub.
    - **Non-Negotiable Transport Rule:** Tunnel-Datagramme fahren **unzuverlässig** (kein `AckEngine`, kein `RxState`, kein Retransmit, kein Reordering), weil inneres TCP sein eigenes Retransmit besitzt und äußeres Retransmit auf LTE/5G zu *TCP-over-TCP-Meltdown* führen würde.
-   - **Hub-Pipeline (`vpn/hub.rs`, `vpn/netstack.rs`):** Ein unprivilegierter Userspace-`smoltcp`-Netstack (`10.200.0.1/30` <-> NAT `10.200.0.2/30`, Port-Pool `20000..40000`) terminiert TCP und proxyt über normale OS-Sockets ins LAN oder Internet. UDP (`UDP_FLOWS_PER_FP = 64`, `UDP_FLOWS_GLOBAL = 1024`) und ICMP werden pro Flow im Userspace geproxyt — **kein** Kernel-`iptables`-NAT und **kein** Root auf dem Hub nötig.
+   - **Hub-Pipeline (`vpn/hub.rs`, `vpn/netstack.rs`):** Standardmäßig terminiert ein unprivilegierter Userspace-`smoltcp`-Netstack (`10.200.0.1/30` <-> NAT `10.200.0.2/30`, Port-Pool `20000..40000`, event-driven Wakeups) TCP und proxyt über OS-Sockets (plus UDP/ICMP Userspace-Flows). Auf Linux-VPS-Hubs steht optional der Kernel-TUN-Fastpath (`GHOST_VPN_KERNEL_TUN=1`, `vbhub0`) zur Verfügung, der `smoltcp` umgeht.
 
 ---
 
@@ -108,7 +109,7 @@ Vantablack bietet zwei Egress-Modi (`src/ghost/net/consumer.rs`):
 
 - **Desktop (`ggn`):** Frameless `tao` + `wry` Webview + System-Tray (`webview`, `tray`) + HTTP Control Center (`src/control.rs`) + CLI (`src/cli.rs`).
 - **Headless / VPS Exit Node:** Kompilierbar mit `--no-default-features --features vpn` (`ggn --exit-node --headless`).
-- **Android (`android_jni.rs` + Kotlin):** `libvantablack.so` (`cdylib`), `GhostVpnService` verwaltet `tun`-FD, Rust treibt `drain_once` + `AndroidTun` (`poll(50ms)` + `AtomicI32` FD-Swap) + `pinned_hub` (damit sich zwei Handys im selben WLAN nicht gegenseitig `hub_addr` hijacken, wenn ein Exit-Hub gewählt ist).
+- **Android (`android_jni.rs` + Kotlin):** `libvantablack.so` (`cdylib`), `GhostVpnService` verwaltet `tun`-FD, Rust treibt `pump_once` + `AndroidTun` (`poll(50ms)` + `AtomicI32` FD-Swap), `pinned_hub` (damit LAN-Peers den gewählten Exit-Hub nicht hijacken), Multi-Hop-Filter (keine privaten LAN-Peers ohne Wi-Fi-IP, Port-443-Relay-Präferenz auf Mobilfunk, `GRET1` in `receiver_open`) und sofortiger Connect zum Builtin-Exit-Hub beim Auto-Start.
 - **Formale Verifikation:** `build.rs` prüft bei jedem Build die SHA-256-Attestierung der ProVerif-Modelle in `formal/` gegen `formal/attestations.json`.
 
 ---
@@ -131,7 +132,7 @@ Vantablack bietet zwei Egress-Modi (`src/ghost/net/consumer.rs`):
    - **Bootstrap-Tracker:** Ein nackter Bootstrap-Tracker liefert nur Peers, die sich dort registriert haben — ein VPS-Exit-Node muss entweder per QR/Invite gepinnt werden oder sich selbst im Tracker ankündigen.
    - **IPv6:** Android-TUN setzt gezielt IPv4-Routing ohne globales `::/0`, weil kein IPv6-Tunnel-Forwarding im Hub existiert.
 6. **Build-Spezifika für Agenten:**
-   - In `Cargo.toml` ist `lto = false` absichtlich gesetzt (`cdylib` + `bin` kollidieren unter LTO auf MSVC).
+   - In `Cargo.toml` ist `lto = false` absichtlich gesetzt (`cdylib` + `bin` kollidieren unter LTO auf MSVC), und `[profile.release]` setzt `panic = "abort"`. Benchmarks/Tests mit `opt-level = 3` daher immer mit `--profile bench-transport` (`panic = "unwind"`) ausführen, nicht mit `--release`.
    - `cargo clippy --all-targets -- -D warnings` ist in der CI hart geschaltet (nur `too_many_arguments`, `type_complexity`, `result_large_err` sind global erlaubt).
 
 ---
@@ -140,5 +141,6 @@ Vantablack bietet zwei Egress-Modi (`src/ghost/net/consumer.rs`):
 
 1. **Feature-Kontext prüfen:** Läuft die Änderung im Default-Build (`webview,vpn`), Headless-VPS (`--no-default-features --features vpn`), Android (`cargo ndk -t arm64-v8a check --no-default-features --features vpn`) oder `research`?
 2. **Hot-Path-Regel achten:** Niemals VPN-Tunnel-Traffic (`GVPN1`) durch `AckEngine`/`RxState` schicken und keine unbeschränkten Channels im VPN-Pfad anlegen.
-3. **Verifikation ausführen:** `cargo test --lib --quiet`, `cargo check --all-targets` und bei `android_jni.rs`-Änderungen zwingend `cargo ndk -t arm64-v8a check --no-default-features --features vpn`.
-4. **Release-Regel beachten:** Jede Code-Änderung wird mit erhöhter Versionsnummer in `Cargo.toml` und `assets/app.rc` als Commit + Tag (`vX.Y.Z`) auf GitHub gepusht.
+3. **Verifikation ausführen:** `cargo test --lib --quiet`, `cargo check --all-targets`, VPN-Gates (`cargo test --profile bench-transport --features vpn --test vpn_gates --test vpn_dns --test vpn_mss --test vpn_resilience --test vpn_transport`) und bei `android_jni.rs`-Änderungen zwingend `cargo ndk -t arm64-v8a check --no-default-features --features vpn`.
+4. **Doku synchron halten:** Bei Architektur-/Protokoll-Updates auch `DEV/AGENT_PRIMER.md` und `DEV/VERIFICATION_AND_BENCHMARKS.md` (inkl. Obsidian-Vault-Kopien unter `Vantablack Brain/00.5_DEV/`) aktuell halten.
+5. **Release-Regel beachten:** Jede Code-Änderung wird mit erhöhter Versionsnummer in `Cargo.toml` und `assets/app.rc` als Commit + Tag (`vX.Y.Z`) auf GitHub gepusht.

@@ -118,7 +118,7 @@ pub fn select_diverse_hops(
     Some(vec![guard_fp, middle_fp, exit_fp.to_string()])
 }
 
-pub const MAX_STREAM_CREDIT: usize = 65536;
+pub const MAX_STREAM_CREDIT: usize = 2 * 1024 * 1024;
 
 const MAX_STREAM_COALESCE_BYTES: usize = 850;
 
@@ -197,6 +197,8 @@ where
 
 pub async fn socks_relay_direct(s: tokio::net::TcpStream, upstream: tokio::net::TcpStream) {
     let mut s = s;
+    let _ = s.set_nodelay(true);
+    let _ = upstream.set_nodelay(true);
     if s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.is_err() {
         return;
     }
@@ -540,6 +542,7 @@ pub async fn handle_socks5_connection(
         chh.remove(&(exit_sh, stream_id));
         return;
     }
+    let _ = s.set_nodelay(true);
 
     let (mut rd, mut wr) = s.into_split();
     let nn2 = Arc::clone(&nn);

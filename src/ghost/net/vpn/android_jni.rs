@@ -1850,6 +1850,9 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_start(
     core.tun = Some(AndroidTun::from_fd(tun_fd));
     use std::os::fd::FromRawFd;
     let sock = Arc::new(unsafe { UdpSocket::from_raw_fd(sock_fd) });
+    let sock_ref = socket2::SockRef::from(&*sock);
+    let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
+    let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
     let _ = sock.set_broadcast(true);
     let _ = sock.set_read_timeout(Some(Duration::from_millis(15)));
 

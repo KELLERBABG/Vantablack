@@ -441,6 +441,7 @@ Interactive documentation portal is live at [**vantablack.kellersystems.dev/docs
 
 For engineers, cryptographers, and contributors wishing to inspect the mathematics, security models, and implementation details:
 
+* [**Project Whitepaper & Claim Ledger**](WHITEPAPER.md) — The whole system in one document: architecture, wire format, every delivery surface, and a ledger marking each published claim verified, partial, simulated, absent or deferred.
 * [**Operator & Configuration Guide**](docs/OPERATOR_GUIDE.md) — Complete installation, Cloudflare DNS seed setup, `GHOST_PSK` private meshes, SOCKS5/Exit nodes, and `GHOST_*` reference.
 * [**Technical Specifications**](docs/SPECIFICATIONS.md) — Low-level frame layouts, Level 2 multi-hop headers, L5 jitter wire structures, and SessionGuard bitmasks.
 * [**SOTA Architectural Benchmark**](docs/SOTA.md) — Architectural and cryptographic benchmark matrix comparing Vantablack against WireGuard, Tailscale, and Tor.

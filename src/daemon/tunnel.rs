@@ -528,7 +528,10 @@ async fn serve_exit(
     };
     let connect = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(resolved)).await;
     let socket = match connect {
-        Ok(Ok(s)) => s,
+        Ok(Ok(s)) => {
+            let _ = s.set_nodelay(true);
+            s
+        }
         Ok(Err(e)) => {
             tracing::warn!(target = %target, error = %e, "Tunnel: exit connect failed");
             send_payload(

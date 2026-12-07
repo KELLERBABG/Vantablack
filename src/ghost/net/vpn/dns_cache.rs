@@ -30,8 +30,8 @@ use std::time::Instant;
 
 use parking_lot::Mutex;
 
-/// Hard entry cap (LRU). 512 answers of at most 1.4 KB is a bounded ceiling.
-pub const DEFAULT_CAPACITY: usize = 512;
+/// Hard entry cap (LRU). 4,096 answers of at most 1.4 KB is a bounded ~5.7 MB ceiling.
+pub const DEFAULT_CAPACITY: usize = 4096;
 /// Answers larger than this are never cached: the UDP reply packet would have
 /// to carry them back through the tunnel, and DNS over UDP caps at ~1.2 KB.
 pub const MAX_RESPONSE_LEN: usize = 1400;
