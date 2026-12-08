@@ -98,7 +98,14 @@ result_large_err = "allow"
 
 [profile.release]
 opt-level = 3         # Maximize execution throughput and enable auto-vectorization
-lto = false           # Off because the cdylib and bin targets collide under LTO on MSVC
+# Thin LTO. The old comment here claimed the cdylib and bin targets collide
+# under LTO on MSVC; measured on the MSVC host, `cargo build --release` links
+# both `ggn.exe` and `vantablack.dll` from this package with `lto = "thin"`.
+# Measured against `lto = false` (tests/sota_benchmarks, 3 runs each, medians):
+# pipeline AEAD+RS+GTFv2 182.2 -> 189.5 MiB/s, ShardSec 61.7 -> 65.5 MiB/s,
+# binary 7.49 -> 8.12 MB, crate rebuild 76 -> 94 s. Thin, not fat: fat holds
+# every crate in one module and buys little above this for a much slower link.
+lto = "thin"
 codegen-units = 1     # Per-crate CGU count is orthogonal to LTO, so this still applies
 strip = "symbols"     # Remove symbols from binary
 panic = "abort"       # Skip unwind tables

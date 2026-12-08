@@ -60,6 +60,10 @@
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html { scroll-behavior: smooth; scroll-padding-top: 84px; }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after { transition-duration: 0.001ms !important; animation-duration: 0.001ms !important; }
+    }
 
     body {
       background: var(--bg);
@@ -122,9 +126,7 @@
     /* —— Sticky Header & Topbar —————————————————————————————————————— */
     .top-header {
       border-bottom: 1px solid var(--border);
-      background: rgba(5, 7, 10, 0.85);
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
+      background: rgba(5, 7, 10, 0.96);
       position: sticky;
       top: 0;
       z-index: 100;
@@ -217,8 +219,7 @@
       transition: all 0.2s;
     }
     .btn-repo:hover {
-      border-color: var(--accent);
-      box-shadow: 0 0 16px rgba(34, 211, 238, 0.25);
+      border-color: var(--border-glow);
     }
     .btn-action {
       display: inline-flex;
@@ -233,11 +234,10 @@
       font-family: var(--font-mono);
       font-weight: 600;
       text-decoration: none;
-      transition: all 0.2s;
+      transition: opacity 0.15s;
     }
     .btn-action:hover {
-      transform: translateY(-1px);
-      box-shadow: 0 6px 20px rgba(34, 211, 238, 0.3);
+      opacity: 0.9;
     }
 
     /* —— Hero ———————————————————————————————————————————————————————— */
@@ -260,10 +260,7 @@
     }
     h1 em {
       font-style: normal;
-      background: linear-gradient(125deg, #22d3ee, #60a5fa 45%, #a78bfa);
-      -webkit-background-clip: text;
-      background-clip: text;
-      -webkit-text-fill-color: transparent;
+      color: var(--accent);
     }
     .lead {
       font-size: 19px;
@@ -285,9 +282,7 @@
     /* The anchor cards reuse the mode-card styling in a full-width section. */
     .anchor-grid { max-width: none; margin: 0; }
     .mode-card {
-      background: rgba(11, 15, 22, 0.7);
-      backdrop-filter: blur(10px);
-      -webkit-backdrop-filter: blur(10px);
+      background: var(--surface-card);
       border: 1px solid var(--border);
       border-radius: var(--radius);
       padding: 18px 20px;
@@ -341,7 +336,7 @@
       transition: transform .15s, box-shadow .15s, border-color .15s;
     }
     .btn-primary { background: var(--accent); color: #04161a; font-weight: 600; }
-    .btn-primary:hover { transform: translateY(-1px); box-shadow: 0 8px 24px rgba(34, 211, 238, 0.28); }
+    .btn-primary:hover { opacity: 0.92; }
     .btn-ghost { border: 1px solid var(--border); color: var(--text); background: var(--surface); }
     .btn-ghost:hover { border-color: var(--border-glow); }
 
@@ -440,7 +435,6 @@
       border: 1px solid var(--border);
       border-radius: var(--radius);
       background: var(--surface-card);
-      box-shadow: 0 8px 32px rgba(0, 0, 0, 0.36);
       -webkit-overflow-scrolling: touch;
     }
     .sota-table {

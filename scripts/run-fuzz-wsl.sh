@@ -5,7 +5,8 @@
 # Usage: run-fuzz-wsl.sh [seconds-per-target]
 set -o pipefail
 export PATH="$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-cd "/mnt/c/Users/INTAL Admin/SYSTEMS & CREATIONS/Vantablack/fuzz" || exit 2
+# Relative to this script, not to one machine's checkout.
+cd "$(dirname "$0")/../fuzz" || exit 2
 
 SECONDS_PER_TARGET="${1:-10}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/vb-fuzz-target}"

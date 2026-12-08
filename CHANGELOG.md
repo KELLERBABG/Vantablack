@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Release profile: thin LTO (`Cargo.toml`).** `[profile.release]` now uses
+  `lto = "thin"` instead of `lto = false`. The comment that had disabled LTO
+  claimed the `cdylib` and `bin` targets collide on MSVC; on the MSVC host
+  `cargo build --release` links both `ggn.exe` and `vantablack.dll` from this
+  package. Measured against `lto = false` (`tests/sota_benchmarks`, 3 runs
+  each): pipeline AEAD+RS+GTFv2 182.2 → 189.5 MiB/s, ShardSec 61.7 →
+  65.5 MiB/s, binary 7.49 → 8.12 MB, crate rebuild 76 → 94 s. `SessionGuard`,
+  RS encode and the hybrid signature stayed inside run-to-run noise.
+- **Build scripts no longer hardcode one checkout (`scripts/build-gate.sh`,
+  `scripts/run-fuzz-wsl.sh`).** Both `cd` into their own repository root now,
+  so the gate runs from any clone instead of only `/mnt/c/Users/INTAL Admin/…`.
+
 ---
 
 ## [3.8.17] — 2026-12-05

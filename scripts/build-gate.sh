@@ -5,7 +5,9 @@
 set -o pipefail
 
 export PATH="$HOME/.cargo/bin:$PATH"
-cd "/mnt/c/Users/INTAL Admin/SYSTEMS & CREATIONS/Vantablack" || exit 2
+# Relative to this script, not to one machine's checkout: an absolute
+# `/mnt/c/Users/...` path here broke the gate on every other host.
+cd "$(dirname "$0")/.." || exit 2
 
 # A target dir under the Linux filesystem, so cargo is not writing object files
 # across the 9p mount for every crate.
