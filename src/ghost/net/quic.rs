@@ -51,7 +51,7 @@ use quinn::rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime,
 };
 use quinn::rustls::SignatureScheme;
-use quinn::{Connection, Endpoint, TransportConfig};
+use quinn::{Connection, Endpoint, TransportConfig, VarInt};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
@@ -87,8 +87,6 @@ pub enum QuicError {
     ClosedStream(#[from] quinn::ClosedStream),
     #[error("QUIC datagram send error: {0}")]
     Datagram(quinn::SendDatagramError),
-    #[error("no room to send a {0}-byte frame within the congestion wait")]
-    Congested(usize),
     #[error("socket error: {0}")]
     Io(#[from] std::io::Error),
     #[error("certificate generation failed: {0}")]
@@ -117,8 +115,6 @@ impl QuicError {
         }
     }
 }
-
-const DATAGRAM_ROOM_TIMEOUT: Duration = Duration::from_millis(50);
 
 pub use super::CarrierPath as FramePath;
 
@@ -285,13 +281,48 @@ impl quinn::rustls::client::danger::ServerCertVerifier for SelfSignedAccepted {
     }
 }
 
+/// Carrier transport tuning. These are not quinn's conservative defaults,
+/// because the carrier exists for the paths where those defaults stall:
+///
+/// * **BBR by default** (`GHOST_QUIC_CC=cubic` or `=reno` restores
+///   loss-based control): a lossy 5G/censored path shows random loss that a
+///   CUBIC window answers by halving, which is exactly the wrong reaction on
+///   the transport that exists to survive that loss. A GTF bulk frame is 1472
+///   B with a ~1396 B payload, so the per-stream window only has to hold one
+///   frame — the **connection** window is what keeps several frames in flight
+///   across a 60–75 ms RTT.
+/// * **2 MiB datagram buffers each way**: 256 KiB held roughly 213 of the
+///   1024 privacy shards the queue accepts. Dropping the oldest queued shard
+///   under congestion is deliberate: the (2,1) RS pool does not need every
+///   shard, and a delayed sender is worse than a shard that never mattered.
+/// * **15 s keep-alive / 60 s idle**: mobile NAT pinholes expire sooner than a
+///   desktop's, and the same values are used on both ends.
 fn transport_config() -> Arc<TransportConfig> {
     let mut t = TransportConfig::default();
-    t.datagram_send_buffer_size(4 * INGRESS_QUEUE * 64)
-        .datagram_receive_buffer_size(Some(4 * INGRESS_QUEUE * 64))
+    t.datagram_send_buffer_size(2 * 1024 * 1024)
+        .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
+        .receive_window(VarInt::from_u32(4 * 1024 * 1024))
+        .stream_receive_window(VarInt::from_u32(1024 * 1024))
+        .send_window(4 * 1024 * 1024)
         .max_idle_timeout(Some(Duration::from_secs(60).try_into().unwrap_or_default()))
-        .keep_alive_interval(Some(Duration::from_secs(15)));
+        .keep_alive_interval(Some(Duration::from_secs(15)))
+        .congestion_controller_factory(congestion_controller());
     Arc::new(t)
+}
+
+/// The congestion controller the operator asked for, BBR unless told
+/// otherwise. No knob here changes framing, handshake or crypto: it selects
+/// how much data is in flight on a link that is already authenticated.
+fn congestion_controller() -> Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> {
+    match std::env::var("GHOST_QUIC_CC")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "cubic" => Arc::new(quinn::congestion::CubicConfig::default()),
+        "reno" | "new_reno" => Arc::new(quinn::congestion::NewRenoConfig::default()),
+        _ => Arc::new(quinn::congestion::BbrConfig::default()),
+    }
 }
 
 pub struct QuicTransport {
@@ -551,12 +582,13 @@ impl QuicLink {
                 return Err(QuicError::FrameTooLarge(frame.len(), self.max_datagram));
             }
             let bytes = bytes::Bytes::copy_from_slice(frame);
-            match tokio::time::timeout(DATAGRAM_ROOM_TIMEOUT, self.conn.send_datagram_wait(bytes))
-                .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => return Err(QuicError::from_datagram(e)),
-                Err(_elapsed) => return Err(QuicError::Congested(frame.len())),
+            // `send_datagram_wait` is a future, not a blocking call: a busy
+            // carrier delays this frame until the window opens instead of
+            // dropping it on a fixed 50 ms deadline. It resolves with
+            // `ConnectionLost` if the link dies, so the connection's idle
+            // timeout — not an arbitrary constant — is the only deadline.
+            if let Err(e) = self.conn.send_datagram_wait(bytes).await {
+                return Err(QuicError::from_datagram(e));
             }
             self.stats.datagrams_sent.fetch_add(1, Ordering::Relaxed);
             self.stats

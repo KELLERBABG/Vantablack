@@ -22,11 +22,11 @@ implements the natives: `init`, `setSessionKey`, `start`, `stats`, `pump`,
 ```bash
 cargo install cargo-ndk
 rustup target add aarch64-linux-android
-cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release --features vpn
+cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release --no-default-features --features vpn
 ```
 
 `jni = "0.21"` is already a target-specific dependency in `Cargo.toml`.
-Typecheck without the NDK: `cargo check --target aarch64-linux-android --features vpn` (the `cdylib` crate-type in `Cargo.toml` is what makes `cargo ndk` emit `libvantablack.so`).
+Typecheck without the NDK: `cargo check --target aarch64-linux-android --no-default-features --features vpn --lib` (the `cdylib` crate-type in `Cargo.toml` is what makes `cargo ndk` emit `libvantablack.so`; `--no-default-features` is required because the default `webview`/`tray` stack is desktop-only).
 
 ## Manifest (snippet)
 

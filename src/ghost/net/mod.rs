@@ -1119,11 +1119,22 @@ pub fn unframe_authenticated(
 
 const MIN_TRANSIT_BURST: u64 = 1500;
 
+/// One peer's own transit share, fed from the measured per-peer shape.
+struct PeerBucket {
+    tokens: u64,
+    rate: u64,
+    last: u64,
+}
+
 pub struct FlowController {
     transit_bucket: AtomicU64,
     transit_rate: AtomicU64,
     transit_burst: AtomicU64,
     last_replenish: AtomicU64,
+    /// Per-peer shares. A peer with an entry is limited to *its* rate; a peer
+    /// without one falls back to the node bucket, so an unmeasured peer is
+    /// never silently unlimited and never charged to another peer's share.
+    peer_transit: parking_lot::Mutex<std::collections::HashMap<String, PeerBucket>>,
 }
 
 impl FlowController {
@@ -1134,6 +1145,7 @@ impl FlowController {
             transit_rate: AtomicU64::new(bytes_per_sec),
             transit_burst: AtomicU64::new((bytes_per_sec / 10).max(MIN_TRANSIT_BURST)),
             last_replenish: AtomicU64::new(now_nanos()),
+            peer_transit: parking_lot::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -1158,6 +1170,46 @@ impl FlowController {
         if current >= bytes as u64 {
             self.transit_bucket
                 .store(current - bytes as u64, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Gives one peer its own token bucket. Called from the shaper tick with the
+    /// rate the per-peer `TransitGovernor` derived, so a peer is limited by what
+    /// its own path measured rather than by the weakest peer in the node.
+    pub fn set_peer_rate_bps(&self, peer: &str, bytes_per_sec: u64) {
+        let rate = bytes_per_sec.max(1);
+        let mut peers = self.peer_transit.lock();
+        let bucket = peers.entry(peer.to_string()).or_insert_with(|| PeerBucket {
+            tokens: rate,
+            rate,
+            last: now_nanos(),
+        });
+        bucket.rate = rate;
+        // Never bank more than one second of a peer's share.
+        bucket.tokens = bucket.tokens.min(rate);
+        bucket.last = now_nanos();
+    }
+
+    /// Charges `bytes` to `peer`'s own share. A peer that has a share and has
+    /// spent it is refused even when the node aggregate is nearly empty; a peer
+    /// with no share is charged to the node bucket exactly as before.
+    pub fn try_consume_transit_for(&self, peer: &str, bytes: usize) -> bool {
+        let now = now_nanos();
+        let mut peers = self.peer_transit.lock();
+        let Some(bucket) = peers.get_mut(peer) else {
+            drop(peers);
+            return self.try_consume_transit(bytes);
+        };
+        let elapsed = now.saturating_sub(bucket.last);
+        let refill = (bucket.rate as u128).saturating_mul(elapsed as u128) / 1_000_000_000;
+        let cap = bucket.rate.max(MIN_TRANSIT_BURST) as u128;
+        bucket.tokens = ((bucket.tokens as u128 + refill).min(cap)) as u64;
+        bucket.last = now;
+        if bucket.tokens >= bytes as u64 {
+            bucket.tokens -= bytes as u64;
             true
         } else {
             false
@@ -1758,5 +1810,36 @@ mod v3_tests {
 
         let parsed = parse_gtf_v3_header(&frame.bytes, &link_hdr_key).expect("parse v3 header");
         assert_eq!(parsed, hdr);
+    }
+}
+
+#[cfg(test)]
+mod peer_transit_tests {
+    use super::*;
+
+    /// The production relay path charges `try_consume_transit_for`; if it fell
+    /// back to the node-wide bucket, one slow peer would throttle every other.
+    #[test]
+    fn a_peer_over_its_share_is_limited_without_limiting_another_peer() {
+        let flow = FlowController::new(1000);
+        flow.set_peer_rate_bps("slow", 1_000);
+        flow.set_peer_rate_bps("fast", 10_000_000);
+
+        assert!(
+            flow.try_consume_transit_for("slow", 900),
+            "the first 900 bytes fit the peer's own share"
+        );
+        assert!(
+            !flow.try_consume_transit_for("slow", 900),
+            "a peer that spent its share must be refused"
+        );
+        assert!(
+            flow.try_consume_transit_for("fast", 900),
+            "a slow peer must not shape another peer"
+        );
+        assert!(
+            flow.try_consume_transit_for("unshaped", 64),
+            "a peer with no measured share still uses the node bucket"
+        );
     }
 }

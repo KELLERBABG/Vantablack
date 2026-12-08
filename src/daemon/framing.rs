@@ -426,8 +426,26 @@ pub(crate) async fn send3_mixed(
     f: &[Vec<u8>],
     tag: &[u8; 16],
 ) {
-    let mut pending = Vec::with_capacity(3);
-    for (i, shard) in f.iter().take(3).enumerate() {
+    send3_mixed_shards(sock, dst, ctx, f, tag, 3).await
+}
+
+/// `send3_mixed` with the shard count chosen by the runtime parity policy.
+///
+/// `shards = 2` is the adaptive RS bypass: on a single clean `fast`/`shielded`
+/// path the parity shard is not worth its third of the uplink, and the receiver
+/// already reconstructs from any two of three because every frame carries its
+/// shard index. `ghost`/`vantablack` never reach this with fewer than three.
+pub(crate) async fn send3_mixed_shards(
+    sock: Arc<UdpSocket>,
+    dst: &SocketAddr,
+    ctx: &SealCtx,
+    f: &[Vec<u8>],
+    tag: &[u8; 16],
+    shards: usize,
+) {
+    let shards = shards.clamp(1, f.len().max(1));
+    let mut pending = Vec::with_capacity(shards);
+    for (i, shard) in f.iter().take(shards).enumerate() {
         let header = ctx.data_header(i as u8, false, 0);
         let frame = match net::try_build_gtf_v2_frame(&header, shard, tag) {
             Ok(v) => v,
@@ -849,5 +867,48 @@ mod spool_key_tests {
             Some(a),
             "and the retained epoch's pair is untouched"
         );
+    }
+}
+
+#[cfg(test)]
+mod parity_shard_tests {
+    use super::*;
+
+    fn ctx() -> SealCtx {
+        SealCtx {
+            key: [0x42; 32],
+            epoch: 7,
+            counter: 1000,
+            nonce: [0x11; 12],
+            direction: NonceDirection::InitiatorToResponder,
+            session_hash: [0xAB, 0xCD, 0x12, 0x34],
+            ratchet_due: false,
+            tail: vantablack::ghost::net::random_tail(),
+        }
+    }
+
+    async fn emitted(shards: usize) -> usize {
+        let rx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = rx.local_addr().unwrap();
+        let tx = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let f = vec![vec![1u8; 64], vec![2u8; 64], vec![3u8; 64]];
+        send3_mixed_shards(tx, &addr, &ctx(), &f, &[0u8; 16], shards).await;
+        let mut buf = [0u8; 2048];
+        let mut n = 0;
+        while tokio::time::timeout(Duration::from_millis(75), rx.recv_from(&mut buf))
+            .await
+            .is_ok_and(|r| r.is_ok())
+        {
+            n += 1;
+        }
+        n
+    }
+
+    /// If the SOCKS path stopped honouring `parity_mode()`, the bypass would be
+    /// dead code: this fails the moment the shard count is ignored.
+    #[tokio::test]
+    async fn the_parity_bypass_really_emits_two_shards() {
+        assert_eq!(emitted(3).await, 3, "full RS(2,1) sends all three shards");
+        assert_eq!(emitted(2).await, 2, "the adaptive bypass sends two");
     }
 }

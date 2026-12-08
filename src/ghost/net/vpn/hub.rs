@@ -13,11 +13,11 @@
 //! All egress produced here is the BARE tunnel datagram (epoch||ctr||rand||ct||tag).
 //! Callers (main.rs) prepend the `GVPN1` magic exactly once when wrapping.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
@@ -50,7 +50,8 @@ pub struct VpnHub {
     pub flows: Arc<UdpFlowTable>,
     pub netstack: Netstack,
     sessions: Mutex<HashMap<String, ClientSession>>,
-    readers_spawned: Mutex<HashSet<FlowKey>>,
+    /// The single thread that reads every live UDP flow socket.
+    reactor: Arc<FlowReactor>,
     ingress: VpnIngress,
     ingress_epochs: Mutex<HashMap<String, u32>>,
     tx_counters: Mutex<HashMap<String, u64>>,
@@ -61,7 +62,7 @@ pub struct VpnHub {
     reader_idle_limit: Duration,
     stats_dropped: AtomicU32,
     /// Bounded (LRU, hard-capped) DNS answer cache for the hub's DNS path.
-    pub dns: super::dns_cache::DnsCache,
+    pub dns: Arc<super::dns_cache::DnsCache>,
     /// Wakes the async egress pump immediately when UDP/DNS/kernel-TUN replies arrive.
     pub egress_notify: Arc<tokio::sync::Notify>,
     /// Optional Linux kernel TUN fastpath (`GHOST_VPN_KERNEL_TUN=1`) bypassing
@@ -142,7 +143,7 @@ impl VpnHub {
             flows,
             netstack,
             sessions: Mutex::new(HashMap::new()),
-            readers_spawned: Mutex::new(HashSet::new()),
+            reactor: FlowReactor::new(),
             ingress: VpnIngress::new(),
             ingress_epochs: Mutex::new(HashMap::new()),
             tx_counters: Mutex::new(HashMap::new()),
@@ -152,7 +153,7 @@ impl VpnHub {
             stats_out: AtomicU32::new(0),
             stats_dropped: AtomicU32::new(0),
             reader_idle_limit,
-            dns: super::dns_cache::DnsCache::new(),
+            dns: Arc::new(super::dns_cache::DnsCache::new()),
             egress_notify,
             #[cfg(all(target_os = "linux", not(target_os = "android")))]
             kernel_tun,
@@ -208,7 +209,7 @@ impl VpnHub {
             self.ingress_epochs.lock().remove(fp);
             self.sessions.lock().remove(fp);
             self.tx_counters.lock().remove(fp);
-            self.readers_spawned.lock().retain(|k| k.fp != fp);
+            self.reactor.forget_fp(fp);
             tracing::info!(peer = %fp, "VPN handshake: epoch rotated, state evicted");
         }
     }
@@ -220,7 +221,7 @@ impl VpnHub {
         self.ingress_epochs.lock().remove(fp);
         let had_session = self.sessions.lock().remove(fp).is_some();
         self.tx_counters.lock().remove(fp);
-        self.readers_spawned.lock().retain(|k| k.fp != fp);
+        self.reactor.forget_fp(fp);
         if had_lease || had_session || evicted_flows > 0 {
             tracing::info!(
                 peer = %fp,
@@ -248,7 +249,7 @@ impl VpnHub {
         self.ingress_epochs.lock().clear();
         self.sessions.lock().clear();
         self.tx_counters.lock().clear();
-        self.readers_spawned.lock().clear();
+        self.reactor.clear();
     }
 
     pub fn authorized(&self, fp: &str) -> bool {
@@ -522,9 +523,7 @@ impl VpnHub {
                             SocketAddr::from((Ipv4Addr::new(9, 9, 9, 9), 53)),
                         );
                     }
-                    if self.readers_spawned.lock().insert(key.clone()) {
-                        self.spawn_flow_reader(key, flow.clone());
-                    }
+                    self.watch_flow(key.clone(), flow.clone());
                 }
             }
             1 => {
@@ -544,75 +543,27 @@ impl VpnHub {
         }
     }
 
-    fn spawn_flow_reader(self: &Arc<Self>, key: FlowKey, flow: Arc<super::UdpFlow>) {
-        let key_out = key.clone();
-        let fp = key.fp.clone();
-        let client_ip = key.overlay_src;
-        let client_port = key.overlay_port;
+    fn watch_flow(self: &Arc<Self>, key: FlowKey, flow: Arc<super::UdpFlow>) {
         let (dst_ip, dst_port) = match key.dst {
             SocketAddr::V4(sa) => (*sa.ip(), sa.port()),
             _ => return,
         };
-        let idle_limit = self.reader_idle_limit;
-        let replies = self.egress_tx.clone();
-        let this = Arc::clone(self);
-        let _ = std::thread::Builder::new()
-            .name("ggn-udp-flow".into())
-            .spawn(move || {
-                let mut buf = vec![0u8; 4096];
-                let mut quiet = Duration::ZERO;
-                loop {
-                    match flow.socket.recv(&mut buf) {
-                        Ok(n) if n > 0 => {
-                            quiet = Duration::ZERO;
-                            tracing::info!(peer = %fp, dst = %dst_ip, bytes = n, "VPN UDP flow reply received from WAN/LAN");
-                            let filtered_dns = if dst_port == 53 {
-                                crate::ghost::net::adblock::filter_dns_response(&buf[..n])
-                            } else {
-                                None
-                            };
-                            let reply_payload = filtered_dns.as_deref().unwrap_or(&buf[..n]);
-                            if dst_port == 53 {
-                                // Cache exactly what the phone is handed
-                                // (filtered or not); the cache keys it by the
-                                // response's own question section and
-                                // refuses anything but NOERROR answers.
-                                this.dns.store(reply_payload);
-                            }
-                            if let Some(ip) = build_udp_packet(
-                                IpAddr::V4(dst_ip),
-                                dst_port,
-                                IpAddr::V4(client_ip),
-                                client_port,
-                                reply_payload,
-                            ) {
-                                if replies.send((fp.clone(), ip)).is_err() {
-                                    break;
-                                }
-                                this.egress_notify.notify_one();
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            quiet += Duration::from_millis(100);
-                            if quiet >= idle_limit {
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(100));
-                        }
-                        Err(e) => {
-                            #[cfg(windows)]
-                            if e.raw_os_error() == Some(10054) {
-                                std::thread::sleep(Duration::from_millis(100));
-                                continue;
-                            }
-                            let _ = e;
-                            break;
-                        }
-                    }
-                }
-                this.readers_spawned.lock().remove(&key_out);
-            });
+        // `key.dst` is the address the client sent to (e.g. the hub overlay
+        // for DNS), which is what the reply must appear to come from — even
+        // when the flow socket actually forwards to the configured resolver.
+        let _ = self.reactor.watch(
+            key.clone(),
+            flow,
+            key.fp.clone(),
+            key.overlay_src,
+            key.overlay_port,
+            dst_ip,
+            dst_port,
+            Arc::clone(&self.dns),
+            self.egress_tx.clone(),
+            Arc::clone(&self.egress_notify),
+            self.reader_idle_limit,
+        );
     }
 
     fn answer_icmp(&self, fp: &str, epoch: u32, pkt: &[u8]) {
@@ -796,6 +747,230 @@ impl VpnHub {
             udp_flows: self.flows.len(),
             counter_headroom_min,
         }
+    }
+}
+
+/// A single thread reads every live UDP flow socket.
+///
+/// The previous design spawned one OS thread per flow, each sleeping 100 ms
+/// between non-blocking reads: N flows cost N thread stacks and N wakeups per
+/// 100 ms, and an idle flow paid up to 100 ms of tail latency on its reply.
+/// The reactor keeps the delivery semantics (idle eviction, DNS filter +
+/// cache, reply construction) while the thread count stays constant and the
+/// idle poll interval backs off from 2 ms to 100 ms only while nothing at all
+/// arrives.
+struct WatchedFlow {
+    key: FlowKey,
+    flow: Arc<super::UdpFlow>,
+    fp: String,
+    client_ip: Ipv4Addr,
+    client_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    /// Last time a datagram was read from this flow (not last send).
+    quiet_since: Instant,
+}
+
+#[derive(Default)]
+struct ReactorState {
+    flows: Vec<WatchedFlow>,
+    stopping: bool,
+}
+
+struct FlowReactor {
+    state: Mutex<ReactorState>,
+    wake: parking_lot::Condvar,
+    threads_started: AtomicUsize,
+}
+
+const REACTOR_MIN_BACKOFF: Duration = Duration::from_millis(2);
+const REACTOR_MAX_BACKOFF: Duration = Duration::from_millis(100);
+/// Bounded reads per socket per pass: one busy flow cannot starve the rest.
+const REACTOR_DRAIN_PER_PASS: usize = 16;
+
+impl FlowReactor {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ReactorState::default()),
+            wake: parking_lot::Condvar::new(),
+            threads_started: AtomicUsize::new(0),
+        })
+    }
+
+    /// Test-only introspection: how many flows the one thread is serving.
+    #[cfg(test)]
+    fn watched(&self) -> usize {
+        self.state.lock().flows.len()
+    }
+
+    /// Test-only introspection: the thread count never grows past one.
+    #[cfg(test)]
+    fn threads_started(&self) -> usize {
+        self.threads_started.load(Ordering::Relaxed)
+    }
+
+    fn watch(
+        self: &Arc<Self>,
+        key: FlowKey,
+        flow: Arc<super::UdpFlow>,
+        fp: String,
+        client_ip: Ipv4Addr,
+        client_port: u16,
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        dns: Arc<super::dns_cache::DnsCache>,
+        egress: std::sync::mpsc::SyncSender<(String, Vec<u8>)>,
+        notify: Arc<tokio::sync::Notify>,
+        idle_limit: Duration,
+    ) -> bool {
+        let added = {
+            let mut st = self.state.lock();
+            if st.stopping || st.flows.iter().any(|w| w.key == key) {
+                false
+            } else {
+                st.flows.push(WatchedFlow {
+                    key,
+                    flow,
+                    fp,
+                    client_ip,
+                    client_port,
+                    dst_ip,
+                    dst_port,
+                    quiet_since: Instant::now(),
+                });
+                true
+            }
+        };
+        if !added {
+            return false;
+        }
+        if self
+            .threads_started
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let this = Arc::clone(self);
+            let _ = std::thread::Builder::new()
+                .name("ggn-udp-reactor".into())
+                .spawn(move || this.run(dns, egress, notify, idle_limit));
+        } else {
+            self.wake.notify_one();
+        }
+        true
+    }
+
+    fn forget_fp(&self, fp: &str) {
+        self.state.lock().flows.retain(|w| w.fp != fp);
+        self.wake.notify_all();
+    }
+
+    fn clear(&self) {
+        self.state.lock().flows.clear();
+        self.wake.notify_all();
+    }
+
+    fn shutdown(&self) {
+        self.state.lock().stopping = true;
+        self.wake.notify_all();
+    }
+
+    fn run(
+        self: Arc<Self>,
+        dns: Arc<super::dns_cache::DnsCache>,
+        egress: std::sync::mpsc::SyncSender<(String, Vec<u8>)>,
+        notify: Arc<tokio::sync::Notify>,
+        idle_limit: Duration,
+    ) {
+        let mut buf = vec![0u8; 4096];
+        let mut backoff = REACTOR_MIN_BACKOFF;
+        loop {
+            let mut st = self.state.lock();
+            if st.stopping {
+                st.flows.clear();
+                return;
+            }
+            if st.flows.is_empty() {
+                self.wake.wait(&mut st);
+                continue;
+            }
+
+            let now = Instant::now();
+            let mut got_data = false;
+            for w in st.flows.iter_mut() {
+                for _ in 0..REACTOR_DRAIN_PER_PASS {
+                    match w.flow.socket.recv(&mut buf) {
+                        Ok(n) if n > 0 => {
+                            got_data = true;
+                            w.quiet_since = now;
+                            let filtered = if w.dst_port == 53 {
+                                crate::ghost::net::adblock::filter_dns_response(&buf[..n])
+                            } else {
+                                None
+                            };
+                            let payload = filtered.as_deref().unwrap_or(&buf[..n]);
+                            if w.dst_port == 53 {
+                                // Cache exactly what the client is handed
+                                // (filtered or not); keyed by the response's
+                                // own question.
+                                dns.store(payload);
+                            }
+                            if let Some(ip) = build_udp_packet(
+                                IpAddr::V4(w.dst_ip),
+                                w.dst_port,
+                                IpAddr::V4(w.client_ip),
+                                w.client_port,
+                                payload,
+                            ) {
+                                // A reply that cannot be queued right now is
+                                // dropped, as on the wire: one slow egress
+                                // consumer must not stall every flow.
+                                if egress.try_send((w.fp.clone(), ip)).is_ok() {
+                                    notify.notify_one();
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) => {
+                            #[cfg(windows)]
+                            if e.raw_os_error() == Some(10054) {
+                                // ICMP port unreachable: keep the flow
+                                // watched, the next query reuses the socket.
+                                break;
+                            }
+                            let _ = e;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Evict flows that have produced nothing for the idle window and
+            // let the flow table's own TTL sweep close the socket.
+            st.flows
+                .retain(|w| now.saturating_duration_since(w.quiet_since) < idle_limit);
+            drop(st);
+
+            if got_data {
+                backoff = REACTOR_MIN_BACKOFF;
+                continue;
+            }
+            let mut st = self.state.lock();
+            if st.stopping {
+                st.flows.clear();
+                return;
+            }
+            let _ = self.wake.wait_for(&mut st, backoff);
+            backoff = backoff.saturating_mul(2).min(REACTOR_MAX_BACKOFF);
+        }
+    }
+}
+
+impl Drop for VpnHub {
+    fn drop(&mut self) {
+        // The reactor thread owns no hub reference, only its socket registry,
+        // so it must be told to exit or it would outlive every test hub.
+        self.reactor.shutdown();
     }
 }
 
@@ -1048,5 +1223,78 @@ mod tests {
         assert_eq!(&resp[4..6], &[0x00, 0x01]); // 1 Question
         assert_eq!(&resp[6..8], &[0x00, 0x00]); // 0 Answers
         assert_eq!(resp.len(), query.len());
+    }
+
+    #[test]
+    fn many_udp_flows_share_one_reactor_thread_and_still_see_replies() {
+        use std::net::UdpSocket;
+        use std::sync::mpsc::sync_channel;
+
+        let reactor = FlowReactor::new();
+        let dns = Arc::new(super::super::dns_cache::DnsCache::new());
+        let (tx, rx) = sync_channel::<(String, Vec<u8>)>(256);
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let table = super::super::UdpFlowTable::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+
+        let n: u16 = 24;
+        let mut last = None;
+        for i in 0..n {
+            let key = FlowKey {
+                fp: "fp".into(),
+                overlay_src: Ipv4Addr::new(10, 66, 0, 10),
+                overlay_port: 5000 + i,
+                dst: SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 9000 + i)),
+            };
+            let flow = table.get_or_create(key.clone()).expect("flow");
+            assert!(reactor.watch(
+                key.clone(),
+                flow.clone(),
+                key.fp.clone(),
+                key.overlay_src,
+                key.overlay_port,
+                Ipv4Addr::new(127, 0, 0, 1),
+                9000 + i,
+                Arc::clone(&dns),
+                tx.clone(),
+                Arc::clone(&notify),
+                Duration::from_secs(5),
+            ));
+            // Registering the same flow again must not add a second watcher.
+            assert!(!reactor.watch(
+                key.clone(),
+                flow.clone(),
+                key.fp.clone(),
+                key.overlay_src,
+                key.overlay_port,
+                Ipv4Addr::new(127, 0, 0, 1),
+                9000 + i,
+                Arc::clone(&dns),
+                tx.clone(),
+                Arc::clone(&notify),
+                Duration::from_secs(5),
+            ));
+            last = Some((key, flow));
+        }
+
+        assert_eq!(
+            reactor.threads_started(),
+            1,
+            "twenty-four flows, one reactor thread"
+        );
+        assert_eq!(reactor.watched(), n as usize);
+
+        let (key, flow) = last.expect("a flow");
+        let peer = UdpSocket::bind("127.0.0.1:0").expect("peer socket");
+        peer.send_to(b"reactor-reply", ("127.0.0.1", flow.local_port()))
+            .expect("send to flow socket");
+        let (fp, pkt) = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("the reactor must deliver the reply");
+        assert_eq!(fp, key.fp);
+        assert_eq!(u16::from_be_bytes([pkt[20], pkt[21]]), key.dst.port());
+        assert_eq!(u16::from_be_bytes([pkt[22], pkt[23]]), key.overlay_port);
+        assert_eq!(&pkt[28..], b"reactor-reply");
+
+        reactor.shutdown();
     }
 }

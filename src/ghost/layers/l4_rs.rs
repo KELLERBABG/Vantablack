@@ -56,6 +56,130 @@ pub fn reconstruct(shards: &mut [Option<Vec<u8>>]) -> Result<(), reed_solomon_er
     RS_2_1.reconstruct(shards)
 }
 
+/// Loss (as a fraction) at or below which a single clean path may drop the
+/// parity shard. Measured, not assumed: below a tenth of a percent the parity
+/// shard buys almost nothing and costs a third of the uplink.
+pub const PARITY_BYPASS_BELOW: f64 = 0.002;
+/// Loss at or above which parity is restored **immediately** (no hysteresis on
+/// the safe side: adding protection must never wait for a streak).
+pub const PARITY_RESTORE_ABOVE: f64 = 0.005;
+/// Consecutive clean observations required before parity is dropped.
+pub const PARITY_HYSTERESIS_SAMPLES: u8 = 3;
+
+/// Whether a stream's RS(2,1) codeword is sent whole (D0, D1, P0) or as its two
+/// data shards only.
+///
+/// `DataOnly` is not a wire change and needs no receive-side cooperation:
+/// every GTFv2 shard carries its own index, the receiver assembles as soon as
+/// any two of the three have arrived (`daemon::framing::assemble`), and
+/// `reconstruct` fills the missing parity. Dropping the parity shard only
+/// removes redundancy, so it is allowed **only** where that is an acceptable
+/// trade: one measured clean path, and a regime that does not claim loss
+/// resilience (`fast`/`shielded`). `ghost`/`vantablack` always keep parity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParityMode {
+    Full,
+    DataOnly,
+}
+
+impl ParityMode {
+    /// Shard indices a sender should emit for this mode.
+    pub fn shard_indices(self) -> &'static [u8] {
+        match self {
+            ParityMode::Full => &[0, 1, 2],
+            ParityMode::DataOnly => &[0, 1],
+        }
+    }
+
+    pub fn shard_count(self) -> usize {
+        self.shard_indices().len()
+    }
+}
+
+/// Runtime parity decision with hysteresis.
+///
+/// Asymmetric by design: dropping parity needs [`PARITY_HYSTERESIS_SAMPLES`]
+/// consecutive clean samples (so one lucky burst cannot disable redundancy),
+/// while restoring it is immediate, and both a second path and a hardened
+/// regime force `Full` on the very next observation.
+#[derive(Debug)]
+pub struct ParityPolicy {
+    mode: ParityMode,
+    streak: u8,
+    streak_toward: Option<ParityMode>,
+}
+
+impl Default for ParityPolicy {
+    fn default() -> Self {
+        // Conservative: no bypass until a caller has supplied real evidence.
+        Self {
+            mode: ParityMode::Full,
+            streak: 0,
+            streak_toward: None,
+        }
+    }
+}
+
+impl ParityPolicy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn mode(&self) -> ParityMode {
+        self.mode
+    }
+
+    fn force_full(&mut self) -> ParityMode {
+        self.mode = ParityMode::Full;
+        self.streak = 0;
+        self.streak_toward = None;
+        self.mode
+    }
+
+    /// Feed one measurement.
+    ///
+    /// `paths` is the number of *usable* distinct paths for this stream and
+    /// `full_rs_required` is true for regimes whose loss resilience is part of
+    /// the product claim (`ghost`, `vantablack`). Either of those, or a second
+    /// path appearing, restores parity at once.
+    pub fn observe(&mut self, loss_rate: f64, paths: usize, full_rs_required: bool) -> ParityMode {
+        if full_rs_required || paths != 1 || !loss_rate.is_finite() || loss_rate < 0.0 {
+            return self.force_full();
+        }
+        let candidate = if loss_rate >= PARITY_RESTORE_ABOVE {
+            // Protection first: a single lossy sample re-enables parity.
+            return self.force_full();
+        } else if loss_rate <= PARITY_BYPASS_BELOW {
+            ParityMode::DataOnly
+        } else {
+            // Inside the band: hold whatever was decided, without counting
+            // toward either direction, so noise around a threshold cannot
+            // flap the mode.
+            self.streak = 0;
+            self.streak_toward = None;
+            return self.mode;
+        };
+
+        if candidate == self.mode {
+            self.streak = 0;
+            self.streak_toward = None;
+            return self.mode;
+        }
+        if self.streak_toward == Some(candidate) {
+            self.streak = self.streak.saturating_add(1);
+        } else {
+            self.streak_toward = Some(candidate);
+            self.streak = 1;
+        }
+        if self.streak >= PARITY_HYSTERESIS_SAMPLES {
+            self.mode = candidate;
+            self.streak = 0;
+            self.streak_toward = None;
+        }
+        self.mode
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdaptiveCodingMode {
     DirectNoFec,
@@ -129,19 +253,21 @@ pub fn encode_aont_rs21(data: &[u8]) -> Vec<Vec<u8>> {
 
 pub fn decode_aont_rs21(shards: &mut [Option<Vec<u8>>]) -> Option<Vec<u8>> {
     reconstruct(shards).ok()?;
-    let d0 = shards[0].as_ref()?;
-    let d1 = shards[1].as_ref()?;
-    let mut framed = Vec::with_capacity(d0.len() + d1.len());
+    let d0 = shards.get(0)?.as_ref()?;
+    let d1 = shards.get(1)?.as_ref()?;
+    let total = d0.len().checked_add(d1.len())?;
+    let mut framed = Vec::with_capacity(total);
     framed.extend_from_slice(d0);
     framed.extend_from_slice(d1);
-    if framed.len() < 4 {
+    let header: [u8; 4] = framed.get(..4)?.try_into().ok()?;
+    let aont_len = u32::from_le_bytes(header) as usize;
+    // `4 + aont_len` is attacker-controlled: a length near `u32::MAX` would
+    // wrap the sum and pass a `len < end` check, so the end is computed checked.
+    let end = 4usize.checked_add(aont_len)?;
+    if framed.len() < end {
         return None;
     }
-    let aont_len = u32::from_le_bytes(framed[..4].try_into().ok()?) as usize;
-    if framed.len() < 4 + aont_len {
-        return None;
-    }
-    aont_inverse(&framed[4..4 + aont_len])
+    aont_inverse(framed.get(4..end)?)
 }
 
 fn gf_mul(mut a: u8, mut b: u8) -> u8 {
@@ -377,6 +503,94 @@ mod tests {
         let mut partial = vec![None, Some(shards[1].clone()), Some(shards[2].clone())];
         let recovered = decode_aont_rs21(&mut partial).expect("decode with shard 1 + parity");
         assert_eq!(recovered.as_slice(), secret);
+    }
+
+    #[test]
+    fn parity_stays_full_until_a_clean_single_path_proves_itself() {
+        let mut policy = ParityPolicy::new();
+        assert_eq!(policy.mode(), ParityMode::Full);
+        assert_eq!(policy.observe(0.0005, 1, false), ParityMode::Full);
+        assert_eq!(
+            policy.observe(0.0005, 1, false),
+            ParityMode::Full,
+            "two samples are not enough"
+        );
+        assert_eq!(
+            policy.observe(0.0005, 1, false),
+            ParityMode::DataOnly,
+            "the third consecutive clean sample drops parity"
+        );
+        assert_eq!(ParityMode::DataOnly.shard_indices(), &[0, 1]);
+        assert_eq!(ParityMode::DataOnly.shard_count(), 2);
+        assert_eq!(ParityMode::Full.shard_indices(), &[0, 1, 2]);
+    }
+
+    #[test]
+    fn one_lossy_sample_restores_parity_immediately() {
+        let mut policy = ParityPolicy::new();
+        for _ in 0..3 {
+            policy.observe(0.0, 1, false);
+        }
+        assert_eq!(policy.mode(), ParityMode::DataOnly);
+        assert_eq!(
+            policy.observe(PARITY_RESTORE_ABOVE, 1, false),
+            ParityMode::Full,
+            "protection is never delayed by hysteresis"
+        );
+    }
+
+    #[test]
+    fn the_band_and_noise_around_a_threshold_never_flap_the_mode() {
+        let band = (PARITY_BYPASS_BELOW + PARITY_RESTORE_ABOVE) / 2.0;
+        let mut policy = ParityPolicy::new();
+        for _ in 0..16 {
+            assert_eq!(policy.observe(band, 1, false), ParityMode::Full);
+        }
+        for _ in 0..3 {
+            policy.observe(0.0, 1, false);
+        }
+        assert_eq!(policy.mode(), ParityMode::DataOnly);
+        for _ in 0..16 {
+            assert_eq!(
+                policy.observe(band, 1, false),
+                ParityMode::DataOnly,
+                "the hysteresis band holds the current decision"
+            );
+        }
+        // Alternating across the bypass threshold in a 2:1 pattern never
+        // produces the three consecutive agreeing samples a flip requires.
+        for loss in [0.0005, band, 0.001, band, 0.0005, band] {
+            assert_eq!(policy.observe(loss, 1, false), ParityMode::DataOnly);
+        }
+    }
+
+    #[test]
+    fn a_second_path_hardened_regime_or_bad_reading_keeps_parity() {
+        let mut policy = ParityPolicy::new();
+        for _ in 0..3 {
+            policy.observe(0.0, 1, false);
+        }
+        assert_eq!(policy.mode(), ParityMode::DataOnly);
+        assert_eq!(
+            policy.observe(0.0, 2, false),
+            ParityMode::Full,
+            "more than one path restores parity immediately"
+        );
+        for _ in 0..3 {
+            policy.observe(0.0, 1, false);
+        }
+        assert_eq!(policy.mode(), ParityMode::DataOnly);
+        assert_eq!(
+            policy.observe(0.0, 1, true),
+            ParityMode::Full,
+            "ghost/vantablack always keep the parity shard"
+        );
+
+        let mut policy = ParityPolicy::new();
+        for _ in 0..8 {
+            assert_eq!(policy.observe(f64::NAN, 1, false), ParityMode::Full);
+            assert_eq!(policy.observe(-0.1, 1, false), ParityMode::Full);
+        }
     }
 
     #[test]

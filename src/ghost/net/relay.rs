@@ -1715,7 +1715,8 @@ impl DerpRelay {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return Forwarded::Dropped(DropReason::UnknownTarget);
         };
-        if !self.flow.try_consume_transit(payload.len()) {
+        // Per-peer first: one peer's share is its own, not the node's aggregate.
+        if !self.flow.try_consume_transit_for(from_fp, payload.len()) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             debug!(from = %from_fp, "DERP: transit quota exhausted, dropping");
             return Forwarded::Dropped(DropReason::QuotaExceeded);

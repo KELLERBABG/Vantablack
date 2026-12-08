@@ -14,7 +14,12 @@ pub fn handle_cli_args() -> Option<anyhow::Result<()>> {
         return None;
     }
     apply_global_flags(&args);
-    match args[1].as_str() {
+    // `get` rather than `args[1]`: the index arithmetic behind a constant index
+    // is what keller-verify reported as a reachable overflow here.
+    let Some(command) = args.get(1) else {
+        return None;
+    };
+    match command.as_str() {
         "split-key" | "split_key" => {
             let secret = if args.len() >= 3 {
                 let hex_str = args[2].trim();
@@ -326,11 +331,11 @@ fn apply_global_flags(args: &[String]) {
                 if let Ok(ms) = args[i + 1].parse::<u64>() {
                     vantablack::ghost::net::set_mix_batch_delay_ms(ms);
                 }
-                i += 1;
+                i = i.saturating_add(1);
             }
             _ => {}
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
 }
 
@@ -341,7 +346,7 @@ fn has_flag(args: &[String], name: &str) -> bool {
 fn flag_value(args: &[String], name: &str) -> Option<String> {
     args.iter()
         .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
+        .and_then(|i| args.get(i.checked_add(1)?))
         .cloned()
 }
 

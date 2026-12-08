@@ -30,9 +30,11 @@
 //! this module ACKs. The in-band [`AckPdu`] defines how a cumulative
 //! acknowledgement is framed for the bulk path.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
+
+use parking_lot::Mutex;
 
 pub type CcClock = Duration;
 
@@ -922,12 +924,29 @@ impl AckPdu {
 
 pub const MIN_SHAPED_RATE_BPS: u64 = 8_000;
 
+/// What one peer is allowed to move, derived only from that peer's own paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerShape {
+    /// The rate this peer may send at, in bytes per second, after the node
+    /// ceiling was divided between the peers that have measurements.
+    pub rate_bps: u64,
+    /// The same peer's own weakest-path rate before the ceiling was shared,
+    /// so a later tick re-derives the share instead of shrinking it again.
+    pub measured_bps: u64,
+    /// How many of that peer's paths were usable in the last measurement.
+    pub paths_seen: usize,
+}
+
 #[derive(Debug)]
 pub struct TransitGovernor {
     ceiling_bps: AtomicU64,
     shaped_bps: AtomicU64,
     updates: AtomicU64,
     paths_seen: AtomicUsize,
+    /// Per-peer shaping state, keyed by peer fingerprint. A peer appears here
+    /// only once it has produced a usable measurement; [`PeerShape::rate_bps`]
+    /// is what that peer may send, and no other peer's rate appears in it.
+    peers: Mutex<HashMap<String, PeerShape>>,
 }
 
 impl TransitGovernor {
@@ -937,6 +956,7 @@ impl TransitGovernor {
             shaped_bps: AtomicU64::new(ceiling_bps.max(MIN_SHAPED_RATE_BPS)),
             updates: AtomicU64::new(0),
             paths_seen: AtomicUsize::new(0),
+            peers: Mutex::new(HashMap::new()),
         }
     }
 
@@ -997,6 +1017,117 @@ impl TransitGovernor {
             }
             None => flow.transit_rate_bps(),
         }
+    }
+
+    /// Shape one peer from *its own* measured paths.
+    ///
+    /// This is the difference that matters on a mixed mesh: the node-wide
+    /// [`apply`](Self::apply) takes the weakest path of *every* peer, so one
+    /// phone on a bad 5G link throttles the whole node. Here the weakest path
+    /// of that peer is the only input, capped by the operator ceiling — a slow
+    /// peer shapes itself and nobody else.
+    ///
+    /// Returns `None` when the peer has nothing usable measured, in which case
+    /// its previous shape (or, for a new peer, the ceiling) is left untouched.
+    pub fn apply_peer(&self, peer: &str, path_rates_bps: &[f64]) -> Option<u64> {
+        let live: Vec<f64> = path_rates_bps
+            .iter()
+            .copied()
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .collect();
+        let weakest = live.iter().copied().fold(f64::INFINITY, f64::min);
+        if !weakest.is_finite() {
+            return None;
+        }
+        let rate = (weakest.min(self.ceiling_bps() as f64)).max(MIN_SHAPED_RATE_BPS as f64) as u64;
+        let mut peers = self.peers.lock();
+        peers.insert(
+            peer.to_string(),
+            PeerShape {
+                rate_bps: rate,
+                measured_bps: rate,
+                paths_seen: live.len(),
+            },
+        );
+        self.updates.fetch_add(1, Ordering::Relaxed);
+        Some(rate)
+    }
+
+    /// Apply every peer's own measurement in one tick, then divide the
+    /// operator ceiling across the peers proportionally when their sum would
+    /// exceed it. The sum of the returned rates is therefore never above
+    /// [`ceiling_bps`](Self::ceiling_bps), while each peer's share still
+    /// depends only on that peer's paths.
+    ///
+    /// Peers absent from `samples` keep their previous shape and are still
+    /// counted when the ceiling is divided, so a silent peer cannot be
+    /// starved by a later tick.
+    pub fn apply_peers(&self, samples: &[(&str, &[f64])]) -> Vec<(String, u64)> {
+        let ceiling = self.ceiling_bps();
+        let mut measured_any = false;
+        let mut measured_paths = 0usize;
+        {
+            let mut peers = self.peers.lock();
+            for (peer, rates) in samples {
+                let live: Vec<f64> = rates
+                    .iter()
+                    .copied()
+                    .filter(|r| r.is_finite() && *r > 0.0)
+                    .collect();
+                let weakest = live.iter().copied().fold(f64::INFINITY, f64::min);
+                if !weakest.is_finite() {
+                    continue;
+                }
+                let rate = (weakest.min(ceiling as f64)).max(MIN_SHAPED_RATE_BPS as f64) as u64;
+                measured_paths += live.len();
+                peers.insert(
+                    peer.to_string(),
+                    PeerShape {
+                        rate_bps: rate,
+                        measured_bps: rate,
+                        paths_seen: live.len(),
+                    },
+                );
+                measured_any = true;
+            }
+            if !measured_any {
+                return Vec::new();
+            }
+            self.paths_seen.store(measured_paths, Ordering::Relaxed);
+            self.updates.fetch_add(1, Ordering::Relaxed);
+
+            let total: u128 = peers.values().map(|s| s.measured_bps as u128).sum();
+            if total > ceiling as u128 {
+                for shape in peers.values_mut() {
+                    // Integer division floors, so the scaled shares cannot sum
+                    // above the ceiling; the `max(1)` keeps a peer from being
+                    // shaped to zero by rounding alone.
+                    let scaled = (shape.measured_bps as u128 * ceiling as u128 / total) as u64;
+                    shape.rate_bps = scaled.max(1);
+                }
+            } else {
+                for shape in peers.values_mut() {
+                    shape.rate_bps = shape.measured_bps;
+                }
+            }
+
+            let mut out: Vec<(String, u64)> = peers
+                .iter()
+                .map(|(fp, s)| (fp.clone(), s.rate_bps))
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        }
+    }
+
+    /// The shape last applied to `peer`, if it has ever been measured.
+    pub fn shaped_for(&self, peer: &str) -> Option<PeerShape> {
+        self.peers.lock().get(peer).copied()
+    }
+
+    /// Number of peers currently holding a shape.
+    pub fn shaped_peers(&self) -> usize {
+        self.peers.lock().len()
     }
 }
 
@@ -1528,6 +1659,67 @@ mod tests {
         assert_eq!(gov.updates(), 0, "nothing measured, nothing to apply");
         assert_eq!(gov.paths_seen(), 0);
         assert_eq!(flow.transit_rate_bps(), configured);
+    }
+
+    #[test]
+    fn a_slow_peer_does_not_shape_another_peer() {
+        let gov = TransitGovernor::new(100 * 125_000);
+        let fast_before = gov.apply_peer("fast", &[8_000_000.0]).unwrap();
+        let slow = gov.apply_peer("slow", &[2_000_000.0]).unwrap();
+        assert_eq!(slow, 2_000_000);
+        let fast_after = gov.apply_peer("fast", &[8_000_000.0]).unwrap();
+        assert_eq!(
+            fast_before, fast_after,
+            "the slow peer must not move the fast peer's shape"
+        );
+        assert_eq!(gov.shaped_for("fast").unwrap().rate_bps, 8_000_000);
+        assert_eq!(gov.shaped_for("slow").unwrap().rate_bps, 2_000_000);
+        assert_eq!(gov.shaped_peers(), 2);
+    }
+
+    #[test]
+    fn the_ceiling_caps_the_sum_of_peer_shapes() {
+        let ceiling = 10 * 125_000;
+        let gov = TransitGovernor::new(ceiling);
+        let samples: Vec<(&str, Vec<f64>)> = vec![
+            ("a", vec![8_000_000.0]),
+            ("b", vec![8_000_000.0]),
+            ("c", vec![8_000_000.0]),
+        ];
+        let refs: Vec<(&str, &[f64])> = samples
+            .iter()
+            .map(|(fp, rates)| (*fp, rates.as_slice()))
+            .collect();
+        let shaped = gov.apply_peers(&refs);
+        assert_eq!(shaped.len(), 3);
+        let sum: u64 = shaped.iter().map(|(_, rate)| *rate).sum();
+        assert!(
+            sum <= ceiling,
+            "peer shapes sum to {sum}, above the {ceiling} B/s ceiling"
+        );
+        assert!(
+            shaped
+                .iter()
+                .all(|(_, rate)| *rate > 0 && *rate < 8_000_000),
+            "every peer is capped below its own measurement: {shaped:?}"
+        );
+    }
+
+    #[test]
+    fn a_peer_with_no_measurement_keeps_its_previous_shape() {
+        let gov = TransitGovernor::new(100 * 125_000);
+        assert_eq!(gov.apply_peer("p", &[5_000_000.0]), Some(5_000_000));
+        let updates = gov.updates();
+        assert_eq!(gov.apply_peer("p", &[]), None);
+        assert_eq!(gov.apply_peer("p", &[0.0, f64::NAN, -1.0]), None);
+        assert_eq!(gov.shaped_for("p").unwrap().rate_bps, 5_000_000);
+        assert_eq!(gov.updates(), updates, "no measurement, no re-shape");
+        assert!(gov.apply_peers(&[]).is_empty());
+        assert_eq!(gov.shaped_peers(), 1);
+        assert!(
+            gov.shaped_for("never-seen").is_none(),
+            "an unmeasured peer has no shape, it is not silently shaped to zero"
+        );
     }
 
     #[test]

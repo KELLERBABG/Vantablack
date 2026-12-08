@@ -236,7 +236,7 @@ All parameters can be passed as environment variables or placed in a `config.env
 | `GHOST_VPN` | *(unset)* | Enable Layer 2/3 VPN mode: `hub` (LAN gateway) or `client` (TUN endpoint) |
 | `GHOST_VPN_HUB_FP` | *(unset)* | *(VPN Client)* 16-hex-char fingerprint of the target VPN Hub |
 | `GHOST_VPN_LOCAL_IP` | `10.66.0.10` | *(VPN Client)* Static overlay IPv4 address assigned to the local TUN adapter |
-| `GHOST_VPN_CLIENTS` | *(deny all)* | *(VPN Hub)* Comma-separated allowlist of client fingerprints permitted on the hub |
+| `GHOST_VPN_CLIENTS` | `any` (all clients) | *(VPN Hub)* Comma-separated allowlist of client fingerprints permitted on the hub; unset means `any` |
 | `GHOST_VPN_LAN_SUBNET`| `192.168.1.0/24`| *(VPN Hub)* Physical LAN subnet routed through the hub's userspace netstack |
 | `GHOST_DATA_DIR` | *(OS default)* | Override directory for `identity.key`, `peers.cache`, and JSON state files |
 | `GHOST_LOG` | `ghost.log` | Log file path (`off` disables file logging) |

@@ -118,17 +118,20 @@ fn element<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     let close = format!("</{tag}>");
     let mut rest = xml;
     while let Some(start) = rest.find(&open) {
-        let after_open = &rest[start + open.len()..];
+        // `find` already guarantees these offsets are in range; the checked
+        // forms keep a later edit from turning device-supplied XML into a
+        // panicking slice.
+        let after_open = rest.get(start.checked_add(open.len())?..)?;
         let gt = after_open.find('>')?;
-        let attrs = &after_open[..gt];
-        let inner = &after_open[gt + 1..];
+        let attrs = after_open.get(..gt)?;
+        let inner = after_open.get(gt.checked_add(1)?..)?;
         let is_ours = attrs.is_empty() || attrs.starts_with([' ', '\t', '\n', '\r']);
         if is_ours && !attrs.ends_with('/') {
             if let Some(end) = inner.find(&close) {
-                return Some(inner[..end].trim());
+                return inner.get(..end).map(str::trim);
             }
         }
-        rest = &rest[start + 1..];
+        rest = rest.get(start.checked_add(1)?..)?;
     }
     None
 }

@@ -9,6 +9,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance & data path
+- **Hub UDP reactor (`src/ghost/net/vpn/hub.rs`).** One `ggn-udp-reactor` thread
+  polls every UDP flow socket non-blocking (bounded 16 reads/pass, 2 → 100 ms
+  backoff, condvar wake on a new flow) instead of one sleeping OS thread per
+  flow. Idle eviction, DNS filter/cache, reply construction and the Windows
+  10054 path are unchanged.
+- **Client DNS cache + RFC 8767 serve-stale (`vpn/dns_cache.rs`,
+  `vpn/client.rs`, `daemon/node.rs`, `vpn/android_jni.rs`).** A fresh hit or a
+  stale answer (resolver silent for 1.8 s, served with a 30 s TTL, never past
+  24 h) is written straight back to the TUN instead of paying the tunnel RTT.
+- **Per-peer transit shaping (`ghost/net/cc.rs`, `ghost/net/mod.rs`,
+  `ghost/net/relay.rs`, `daemon/node.rs`).** Each peer is shaped from its own
+  measured path and enforced by `try_consume_transit_for`, so one slow peer no
+  longer throttles the node; the ceiling caps the sum.
+- **QUIC carrier (`ghost/net/quic.rs`, `--features quic`).** BBR congestion
+  control (quinn `BbrConfig`, `GHOST_QUIC_CC=cubic|reno` as the escape hatch),
+  4 MiB connection/stream windows, 2 MiB datagram buffers; the fixed 50 ms
+  `DATAGRAM_ROOM_TIMEOUT` is gone in favour of `send_datagram_wait`.
+- **Adaptive RS(2,1) (`ghost/layers/l4_rs.rs`, `ghost/net/mesh.rs`,
+  `daemon/framing.rs`, `daemon/relay_fallback.rs`, `socks.rs`).** On a single
+  clean `fast`/`shielded` path the SOCKS data path sends two shards instead of
+  three — both the CONNECT send and the stream body, which leaves through
+  `send3_adaptive` (hysteresis: bypass
+  ≤ 0.2 % loss after 3 clean measurements, parity back at ≥ 0.5 %;
+  `ghost`/`vantablack` and multipath keep full RS).
+
+### Security
+- **Two-stage anti-replay.** `SessionGuard::{peek,commit}` are now wired through
+  `VpnIngress::open`/`open_v2`, the peer loop and `wan_mesh`: a replayed or
+  out-of-window counter is refused **before** the AEAD, and the window advances
+  only after the tag verifies, so a forged packet cannot consume a slot. The
+  window is per ratchet epoch, because counters restart at zero on every step,
+  and the epoch before the current one keeps its own window: rotation neither
+  re-opens counters already delivered in the old epoch nor lets a forged or
+  stale epoch value reset the live window.
+- **RX crypto (`ghost/net/shardsec.rs`).** After two shards authenticate the
+  third is never decrypted, and one `EpochKeyring` derivation serves a whole
+  message instead of one per shard.
+- **Parser hardening (`ghost/net/upnp.rs`, `v2/discovery.rs`,
+  `layers/l4_rs.rs`).** `PeerDescriptorV2::from_bytes`, `upnp::element` and
+  `decode_aont_rs21` compute offsets with `checked_add` and read with `get`.
+
 ### Changed
 - **Release profile: thin LTO (`Cargo.toml`).** `[profile.release]` now uses
   `lto = "thin"` instead of `lto = false`. The comment that had disabled LTO

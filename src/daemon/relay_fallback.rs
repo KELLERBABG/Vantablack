@@ -105,7 +105,11 @@ pub(crate) async fn send3_adaptive(
             .map(|entry| *entry.value())
             .unwrap_or(*primary_dst)
     };
-    if f.len() >= 3 {
+    // The adaptive RS bypass has to cover this path too: the SOCKS stream body
+    // is sent from here, not from the CONNECT branch, and a policy that only
+    // shaped the handshake would leave every payload byte on full RS.
+    let shards = router.parity_mode().shard_count().min(f.len());
+    if shards == 3 {
         let frames: Vec<Vec<u8>> = (0..3)
             .map(|i| net::build_gtf_v2_frame(&ctx.data_header(i as u8, false, 0), &f[i], tag))
             .collect();
@@ -126,7 +130,7 @@ pub(crate) async fn send3_adaptive(
     let divergent_enabled = std::env::var("GHOST_DIVERGENT_SHARDS")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    if divergent_enabled && f.len() >= 3 {
+    if divergent_enabled && shards == 3 {
         let mut carriers: Vec<(String, SocketAddr)> = all_peers
             .iter()
             .filter(|e| {
@@ -179,11 +183,19 @@ pub(crate) async fn send3_adaptive(
             return Routed::Direct;
         }
     }
-    let routes = router.assign_shards_to_primary(primary_fp, f.len());
+    let routes = router.assign_shards_to_primary(primary_fp, shards);
     let mut disjoint_constraint = net::orbit::DisjointRouteConstraint::new();
 
     if sock.local_addr().ok() == nc.socket.local_addr().ok() {
-        send3_mixed(Arc::clone(&nc.socket), &target_addr, ctx, f, tag).await;
+        super::framing::send3_mixed_shards(
+            Arc::clone(&nc.socket),
+            &target_addr,
+            ctx,
+            f,
+            tag,
+            shards,
+        )
+        .await;
     } else {
         for route in routes {
             let idx = route.shard_index as usize;
@@ -743,6 +755,89 @@ mod wan_core_unit_tests {
             tokio::time::timeout(Duration::from_millis(80), peer3_sock.recv_from(&mut buf))
                 .await
                 .is_err()
+        );
+    }
+
+    /// The SOCKS stream body is sent by `send3_adaptive`, so the adaptive RS
+    /// bypass has to be visible here and not only on the CONNECT send.
+    #[tokio::test]
+    pub(crate) async fn send3_adaptive_honours_the_parity_bypass_on_the_data_path() {
+        let nc = Arc::new(GhostNode::new("127.0.0.1:0").await.unwrap());
+        let send_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let primary_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer2_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer3_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let primary_addr = primary_sock.local_addr().unwrap();
+        let all_peers: Arc<DashMap<String, SocketAddr>> = Arc::new(DashMap::new());
+        all_peers.insert("primary_fp".to_string(), primary_addr);
+        all_peers.insert("peer2_fp".to_string(), peer2_sock.local_addr().unwrap());
+        all_peers.insert("peer3_fp".to_string(), peer3_sock.local_addr().unwrap());
+
+        let router = vantablack::ghost::net::mesh::AdaptiveShardRouter::new();
+        // The default regime is `ghost`, which pins full RS by policy — the
+        // SOCKS proxy runs `fast`/`shielded`, where the bypass applies.
+        router.set_regime(vantablack::ghost::v2::regime::Regime::Fast);
+        // Three consecutive clean measurements on a single path are what the
+        // policy requires before it drops parity.
+        for _ in 0..4 {
+            router.record_success("primary_fp", 900.0);
+        }
+        assert_eq!(
+            router.parity_mode(),
+            vantablack::ghost::layers::l4_rs::ParityMode::DataOnly,
+            "a clean single path must switch the policy to the bypass"
+        );
+
+        let ctx = SealCtx {
+            key: [0x33; 32],
+            epoch: 0,
+            counter: 43,
+            nonce: [0x44; 12],
+            direction: NonceDirection::InitiatorToResponder,
+            session_hash: [0xAA, 0xBB, 0xCC, 0xDD],
+            ratchet_due: false,
+            tail: vantablack::ghost::net::random_tail(),
+        };
+        let (shards, tag) = enc_split(&ctx, b"stream body");
+
+        let routed = send3_adaptive(
+            &nc,
+            &send_sock,
+            &primary_addr,
+            "primary_fp",
+            &ctx,
+            &shards,
+            &tag,
+            &router,
+            &all_peers,
+            None,
+            "me_fp",
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(routed, Routed::Direct);
+
+        let mut received = Vec::new();
+        let mut buf = [0u8; 2048];
+        for _ in 0..2 {
+            let (amt, _) =
+                tokio::time::timeout(Duration::from_secs(1), primary_sock.recv_from(&mut buf))
+                    .await
+                    .expect("the data path must still deliver both data shards")
+                    .unwrap();
+            assert!(amt >= net::MIN_FRAME_SIZE);
+            received.push(buf[net::OFFSET_SHARD_INDEX]);
+        }
+        received.sort();
+        assert_eq!(received, vec![0, 1]);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), primary_sock.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "the parity shard must not be sent while the policy is bypass"
         );
     }
 

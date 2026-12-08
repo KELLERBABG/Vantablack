@@ -601,8 +601,9 @@ The split is `QuicLink::send_frame`'s decision, reported back as `CarrierPath::D
 so a caller — and the transport bench — can see which route a frame took instead of
 guessing. `send_frame_as` forces a framing when a caller has an opinion.
 
-A datagram that finds no room waits up to **50 ms** (`DATAGRAM_ROOM_TIMEOUT`) for space and is
-then reported as *not carried*. It deliberately does **not** use quinn's `send_datagram`, which
+A datagram that finds no room waits for the connection's own send window to open
+(`send_datagram_wait`) — there is no fixed 50 ms deadline any more — and the frame is then
+reported as *not carried* if the carrier refuses it. It deliberately does **not** use quinn's `send_datagram`, which
 frees space by discarding the oldest *queued* datagrams: silently dropping a shard would turn
 this carrier back into the lossy one it was chosen to improve on. "Not carried" lets the egress
 fall through to UDP with the frame intact.

@@ -25,10 +25,10 @@ flowchart LR
     end
 ```
 
-- **Overlay network:** `10.66.0.0/24`. Each client leases one overlay IP bound to its **Ed25519 fingerprint**. Membership is an explicit authorization decision: the hub admits only fingerprints listed in `GHOST_VPN_CLIENTS`.
+- **Overlay network:** `10.66.0.0/24`. Each client leases one overlay IP bound to its **Ed25519 fingerprint**. Membership is an explicit authorization decision: the hub admits only fingerprints listed in `GHOST_VPN_CLIENTS` — and because an unset value is `any`, a deployment that wants an allowlist must set it.
 - **Hub (server):** unprivileged, single binary. TCP is terminated by an embedded [smoltcp](https://github.com/smoltcp-rs/smoltcp) userspace stack; terminated flows proxy out through ordinary OS sockets to the LAN. UDP and ICMP are proxied per-flow. No TUN device, no IP forwarding, no OS NAT commands.
 - **Client (phone/laptop):** a real TUN device (wintun on Windows, `/dev/net/tun` on Unix) with the overlay IP; the GHOST core seals every packet the OS routes into it and ships it to the hub over the mesh.
-- **MTU:** the client TUN runs at **1360 bytes**. A sealed tunnel datagram is `IP packet + 36 B` (epoch/counter/random segment + 16-byte AEAD tag) = at most 1396 B, inside both GTF bulk payload capacities (1418 B v2 / 1446 B v1) — the mesh never fragments tunnel traffic, and `cargo test` asserts the budget.
+- **MTU:** the client TUN runs at **1280 bytes** (`vpn::TUN_MTU`). A sealed tunnel datagram is `IP packet + 36 B` (epoch/counter/random segment + 16-byte AEAD tag) = at most 1316 B, inside both GTF bulk payload capacities (1418 B v2 / 1446 B v1) — the mesh never fragments tunnel traffic, and `cargo test` asserts the budget.
 
 ---
 

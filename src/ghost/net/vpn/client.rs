@@ -10,12 +10,16 @@
 //! [`MeshReceiver`] so tests run against in-memory queues (and the
 //! LossyVirtualLink in `virtual_net.rs`).
 
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
+use super::dns_cache::{question_signature, DnsCache};
 use super::{seal_datagram, OpenOutcome, VpnIngress};
 
 pub trait MeshSender: Send + Sync {
@@ -34,6 +38,13 @@ pub struct ClientState {
     ingress: VpnIngress,
     pub watchdog: Mutex<resilience::TunnelWatchdog>,
     last_inbound_ms: AtomicU64,
+    /// Answers this node already holds, so a repeated lookup never enters the
+    /// tunnel. Filled from the replies the tunnel delivers (`note_dns_reply`),
+    /// which are exactly the packets the resolver actually sent.
+    pub dns: DnsCache,
+    /// First time an identical query was forwarded and not yet answered: the
+    /// RFC 8767 serve-stale clock.
+    pending_dns: Mutex<HashMap<(Vec<u8>, u16, u16), Instant>>,
 }
 
 impl ClientState {
@@ -46,6 +57,8 @@ impl ClientState {
             ingress: VpnIngress::new(),
             watchdog: Mutex::new(resilience::TunnelWatchdog::new()),
             last_inbound_ms: AtomicU64::new(0),
+            dns: DnsCache::new(),
+            pending_dns: Mutex::new(HashMap::new()),
         }
     }
 
@@ -85,6 +98,112 @@ impl ClientState {
     pub fn tx_counter(&self) -> u64 {
         self.tx_counter.load(Ordering::Relaxed)
     }
+
+    /// Learns from a DNS reply the tunnel delivered: only a packet whose source
+    /// port is 53 is stored, and the response's own question keys it.
+    pub fn note_dns_reply(&self, ip_packet: &[u8]) {
+        let Some((payload, (_, src_port), _)) = udp_parts(ip_packet) else {
+            return;
+        };
+        if src_port != 53 {
+            return;
+        }
+        self.dns.store(payload);
+        if let Some(sig) = question_signature(payload) {
+            self.pending_dns.lock().remove(&sig);
+        }
+    }
+
+    /// Answers a DNS query from the client's own cache, as a complete inner IP
+    /// packet addressed back to the sender. `None` means it must be tunnelled.
+    pub fn local_dns_reply(&self, ip_packet: &[u8]) -> Option<Vec<u8>> {
+        let (payload, (src, src_port), (dst, dst_port)) = udp_parts(ip_packet)?;
+        if dst_port != 53 || payload.len() < 12 {
+            return None;
+        }
+        let answer = self.dns.answer(payload)?;
+        if let Some(sig) = question_signature(payload) {
+            self.pending_dns.lock().remove(&sig);
+        }
+        super::hub::build_udp_packet(
+            IpAddr::V4(dst),
+            dst_port,
+            IpAddr::V4(src),
+            src_port,
+            &answer,
+        )
+    }
+
+    /// Decides what to do with one inner packet on the client's send path.
+    ///
+    /// Order: a fresh cached answer goes straight back to the TUN; an identical
+    /// query that has been outstanding for `stale_after` (a resolver that is
+    /// not answering — RFC 8767 says 1.8 s is a reasonable floor) is answered
+    /// from the expired entry with [`super::dns_cache::STALE_TTL`]; everything
+    /// else is forwarded and the pending clock starts on first sight.
+    pub fn dns_plan(&self, ip_packet: &[u8], now: Instant, stale_after: Duration) -> DnsAction {
+        let Some((payload, (src, src_port), (dst, dst_port))) = udp_parts(ip_packet) else {
+            return DnsAction::Forward;
+        };
+        if dst_port != 53 {
+            return DnsAction::Forward;
+        }
+        if let Some(reply) = self.local_dns_reply(ip_packet) {
+            return DnsAction::Answer(reply);
+        }
+        let Some(sig) = question_signature(payload) else {
+            return DnsAction::Forward;
+        };
+        let mut pending = self.pending_dns.lock();
+        let due = match pending.get(&sig) {
+            Some(first) => now.saturating_duration_since(*first) >= stale_after,
+            None => {
+                pending.insert(sig.clone(), now);
+                false
+            }
+        };
+        if !due {
+            return DnsAction::Forward;
+        }
+        let Some(stale) = self.dns.answer_stale(payload) else {
+            return DnsAction::Forward;
+        };
+        pending.remove(&sig);
+        match super::hub::build_udp_packet(
+            IpAddr::V4(dst),
+            dst_port,
+            IpAddr::V4(src),
+            src_port,
+            &stale,
+        ) {
+            Some(reply) => DnsAction::Answer(reply),
+            None => DnsAction::Forward,
+        }
+    }
+}
+
+/// What the client's send path must do with one inner packet.
+pub enum DnsAction {
+    /// Seal and send it through the tunnel as usual.
+    Forward,
+    /// Write this inner packet back to the TUN instead (cache or stale hit).
+    Answer(Vec<u8>),
+}
+
+/// Splits an inner IPv4/UDP packet into `(payload, (src, src_port), (dst, dst_port))`.
+fn udp_parts(pkt: &[u8]) -> Option<(&[u8], (Ipv4Addr, u16), (Ipv4Addr, u16))> {
+    if pkt.len() < 28 || pkt[0] >> 4 != 4 || pkt[9] != 17 {
+        return None;
+    }
+    let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+    if ihl < 20 || pkt.len() < ihl + 8 {
+        return None;
+    }
+    let src = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+    let dst = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+    let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
+    let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
+    Some((pkt.get(ihl + 8..)?, (src, src_port), (dst, dst_port)))
 }
 
 #[derive(Debug)]
@@ -129,6 +248,10 @@ fn deliver_outcome_to_tun(
             advanced,
         } => {
             state.note_inbound();
+            // Every client path (desktop pump, Android drain) delivers replies
+            // through here, so the DNS cache is filled without a second call
+            // site: a reply the resolver really sent is what gets learned.
+            state.note_dns_reply(&ip_packet);
             match tun.write_packet(&ip_packet) {
                 Ok(_) => (true, advanced),
                 Err(_) => (false, advanced),
@@ -162,8 +285,8 @@ pub fn open_v2_to_tun(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::TUNNEL_HDR_LEN;
+    use super::*;
     use crate::ghost::net::vpn::tun::FakeTun;
 
     struct ChanSender(std::sync::mpsc::Sender<Vec<u8>>);
@@ -264,6 +387,158 @@ mod tests {
             wire.len()
         );
         assert!(GTF_BULK_SIZE >= wire.len());
+    }
+
+    fn dns_message(id: u16, name: &str, ttl: Option<u32>) -> Vec<u8> {
+        let mut m = Vec::new();
+        m.extend_from_slice(&id.to_be_bytes());
+        m.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+        let mut qlen = 1;
+        for label in name.split('.').filter(|l| !l.is_empty()) {
+            m.push(label.len() as u8);
+            m.extend_from_slice(label.as_bytes());
+            qlen += 1 + label.len();
+        }
+        m.push(0);
+        m.extend_from_slice(&1u16.to_be_bytes());
+        m.extend_from_slice(&1u16.to_be_bytes());
+        if let Some(ttl) = ttl {
+            m[2] = 0x81;
+            m[3] = 0x80;
+            m[7] = 1; // ancount
+            m.extend_from_slice(&[0xC0, 0x0C]);
+            m.extend_from_slice(&1u16.to_be_bytes());
+            m.extend_from_slice(&1u16.to_be_bytes());
+            m.extend_from_slice(&ttl.to_be_bytes());
+            m.extend_from_slice(&4u16.to_be_bytes());
+            m.extend_from_slice(&[93, 184, 216, 34]);
+        }
+        let _ = qlen;
+        m
+    }
+
+    fn wrap_udp(payload: &[u8], src_port: u16, dst_port: u16) -> Vec<u8> {
+        crate::ghost::net::vpn::hub::build_udp_packet(
+            IpAddr::V4(if src_port == 53 {
+                Ipv4Addr::new(1, 1, 1, 1)
+            } else {
+                Ipv4Addr::new(10, 66, 0, 10)
+            }),
+            src_port,
+            IpAddr::V4(if src_port == 53 {
+                Ipv4Addr::new(10, 66, 0, 10)
+            } else {
+                Ipv4Addr::new(1, 1, 1, 1)
+            }),
+            dst_port,
+            payload,
+        )
+        .expect("udp packet")
+    }
+
+    #[test]
+    fn a_repeated_lookup_is_answered_locally() {
+        let c = ClientState::new("c", [3u8; 32]);
+        c.dns.store(&dns_message(11, "cdn.example.com", Some(60)));
+
+        let query = wrap_udp(&dns_message(99, "cdn.example.com", None), 51555, 53);
+        let reply = c
+            .local_dns_reply(&query)
+            .expect("cache hit answers locally");
+        let payload = &reply[28..];
+        assert_eq!(&payload[0..2], &99u16.to_be_bytes(), "caller's ID");
+        assert_eq!(&reply[12..16], &[1, 1, 1, 1], "reply claims the resolver");
+        assert_eq!(u16::from_be_bytes([reply[22], reply[23]]), 51555);
+        assert_eq!(payload[6..8], 1u16.to_be_bytes(), "one answer");
+    }
+
+    #[test]
+    fn tunnelled_replies_fill_the_client_cache() {
+        let c = ClientState::new("c", [2u8; 32]);
+        let reply = wrap_udp(&dns_message(5, "a.example.com", Some(60)), 53, 51555);
+        c.note_dns_reply(&reply);
+        assert_eq!(c.dns.len(), 1);
+
+        // A non-DNS source port is not learned from.
+        c.note_dns_reply(&wrap_udp(b"not dns", 443, 51555));
+        assert_eq!(c.dns.len(), 1);
+
+        // A truncated DNS-looking packet cannot panic or be stored.
+        c.note_dns_reply(&wrap_udp(&[0x12, 0x34], 53, 51555));
+        assert_eq!(c.dns.len(), 1);
+    }
+
+    #[test]
+    fn serve_stale_needs_the_timeout_and_a_cached_answer() {
+        let c = ClientState::new("c", [4u8; 32]);
+        c.dns.store(&dns_message(1, "stale.example.com", Some(5)));
+        c.dns.age_all(Duration::from_secs(60));
+        let query = wrap_udp(&dns_message(7, "stale.example.com", None), 51555, 53);
+        let t0 = Instant::now();
+        let window = Duration::from_millis(1800);
+
+        assert!(
+            matches!(c.dns_plan(&query, t0, window), DnsAction::Forward),
+            "first sight of the query is forwarded (and the clock starts)"
+        );
+        assert!(
+            matches!(
+                c.dns_plan(&query, t0 + Duration::from_millis(500), window),
+                DnsAction::Forward
+            ),
+            "inside the window the resolver still gets its chance"
+        );
+        match c.dns_plan(&query, t0 + Duration::from_secs(2), window) {
+            DnsAction::Answer(pkt) => {
+                let payload = &pkt[28..];
+                assert_eq!(&payload[0..2], &7u16.to_be_bytes());
+                // 12 header + qname (labels + root) + qtype/qclass + answer
+                // (2 name ptr + 2 type + 2 class) → the TTL field.
+                let qname = 1 + "stale".len() + 1 + "example".len() + 1 + "com".len() + 1;
+                let ttl_off = 12 + qname + 4 + 6;
+                assert_eq!(
+                    u32::from_be_bytes(payload[ttl_off..ttl_off + 4].try_into().unwrap()),
+                    super::super::dns_cache::STALE_TTL
+                );
+            }
+            DnsAction::Forward => panic!("an expired cached answer must be served stale"),
+        }
+        assert_eq!(c.dns.stale_served(), 1);
+    }
+
+    #[test]
+    fn the_delivery_path_is_what_fills_the_client_cache() {
+        let key = [8u8; 32];
+        let phone = ClientState::new("phone", key);
+        let tun = FakeTun::new();
+        let reply_ip = wrap_udp(&dns_message(3, "nas.home", Some(60)), 53, 51555);
+        let wire = seal_datagram(&key, 1, 1, &reply_ip);
+        let (accepted, _) = open_to_tun(&phone, &wire, &tun);
+        assert!(accepted);
+        assert_eq!(phone.dns.len(), 1, "open_to_tun learns from the reply");
+        assert_eq!(tun.drain_outbound().len(), 1, "and still writes the TUN");
+    }
+
+    #[test]
+    fn an_error_is_never_served_from_the_client_cache() {
+        let c = ClientState::new("c", [5u8; 32]);
+        let mut err = dns_message(1, "gone.example.com", Some(60));
+        err[3] = 0x83; // rcode 3 (NXDOMAIN)
+        c.dns.store(&err);
+        c.dns.age_all(Duration::from_secs(600));
+        assert_eq!(c.dns.len(), 0, "errors are not cached at all");
+
+        let query = wrap_udp(&dns_message(2, "gone.example.com", None), 51555, 53);
+        let t0 = Instant::now();
+        let _ = c.dns_plan(&query, t0, Duration::from_millis(1800));
+        assert!(matches!(
+            c.dns_plan(
+                &query,
+                t0 + Duration::from_secs(5),
+                Duration::from_millis(1800)
+            ),
+            DnsAction::Forward
+        ));
     }
 }
 

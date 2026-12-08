@@ -305,7 +305,17 @@ mod unixtun {
                 .args(["addr", "replace", &cidr, "dev", name])
                 .status();
             let _ = std::process::Command::new("ip")
-                .args(["link", "set", "dev", name, "mtu", &mtu_s, "txqueuelen", "2048", "up"])
+                .args([
+                    "link",
+                    "set",
+                    "dev",
+                    name,
+                    "mtu",
+                    &mtu_s,
+                    "txqueuelen",
+                    "2048",
+                    "up",
+                ])
                 .status();
             Ok(Self {
                 fd,

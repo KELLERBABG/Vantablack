@@ -358,21 +358,21 @@ fn receiver_open(
         return None;
     }
     let n = u16::from_be_bytes([decrypted_msg[0], decrypted_msg[1]]) as usize;
-                    let payload = decrypted_msg.get(2..2 + n)?;
-                if payload.len() > MAGIC.len() && &payload[..MAGIC.len()] == MAGIC.as_slice() {
-                    // No per-packet logcat line here: at the measured 75 Mbps
-                    // this path decrypts ~6 500 frames per second, and a log
-                    // line each starved logd on the device. Count them and
-                    // report periodically instead; failures still log above.
-                    let frames = RX_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-                    if frames % RX_LOG_EVERY == 0 {
-                        alog!(
-                            "receiver_open: {} tunnel frames decrypted (last wire_len={})",
-                            frames,
-                            payload.len() - MAGIC.len()
-                        );
-                    }
-                    Some(payload[MAGIC.len()..].to_vec())
+    let payload = decrypted_msg.get(2..2 + n)?;
+    if payload.len() > MAGIC.len() && &payload[..MAGIC.len()] == MAGIC.as_slice() {
+        // No per-packet logcat line here: at the measured 75 Mbps
+        // this path decrypts ~6 500 frames per second, and a log
+        // line each starved logd on the device. Count them and
+        // report periodically instead; failures still log above.
+        let frames = RX_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+        if frames % RX_LOG_EVERY == 0 {
+            alog!(
+                "receiver_open: {} tunnel frames decrypted (last wire_len={})",
+                frames,
+                payload.len() - MAGIC.len()
+            );
+        }
+        Some(payload[MAGIC.len()..].to_vec())
     } else if payload.starts_with(crate::ghost::net::vpn::relay_hop::VPN_RET_MAGIC) {
         Some(payload.to_vec())
     } else if payload.starts_with(GHOST_BYE_MAGIC) {
@@ -418,7 +418,12 @@ pub struct AndroidCore {
     pub pinned_peers: Mutex<Vec<std::net::SocketAddr>>,
     pub pending_hs: Mutex<std::collections::HashMap<std::net::SocketAddr, PendingAndroidHs>>,
     pub rx_hs_shards: Mutex<std::collections::HashMap<(std::net::SocketAddr, u32), RxHsShards>>,
-    pub relay_ratchets: Mutex<std::collections::HashMap<std::net::SocketAddr, crate::ghost::session::ratchet::SessionRatchet>>,
+    pub relay_ratchets: Mutex<
+        std::collections::HashMap<
+            std::net::SocketAddr,
+            crate::ghost::session::ratchet::SessionRatchet,
+        >,
+    >,
     pub circuit_id: u64,
     pub multi_hop_logged: AtomicBool,
 }
@@ -1085,6 +1090,20 @@ pub fn pump_once(core: &mut AndroidCore, buf: &mut [u8]) {
     };
     let session_hash = *core.session_hash.lock();
 
+    // Client-side DNS: a fresh hit or an RFC 8767 stale answer is written back
+    // to the TUN here instead of paying the tunnel round trip.
+    if let crate::ghost::net::vpn::client::DnsAction::Answer(reply) = core.state.dns_plan(
+        &buf[..n],
+        std::time::Instant::now(),
+        Duration::from_millis(1800),
+    ) {
+        if let Some(t) = core.tun.as_ref() {
+            let _ = t.write_packet(&reply);
+        }
+        core.rx_ctr.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+
     if let Some(wire) = seal_from_tun(&core.state, &buf[..n]) {
         let wants_multihop = std::env::var(crate::ghost::v2::regime::REGIME_ENV)
             .ok()
@@ -1105,8 +1124,7 @@ pub fn pump_once(core: &mut AndroidCore, buf: &mut [u8]) {
                     .iter()
                     .filter_map(|(&addr, &(rk, rsh))| match addr {
                         std::net::SocketAddr::V4(v4)
-                            if v4.ip() != hub_v4.ip()
-                                && (has_lan || !v4.ip().is_private()) =>
+                            if v4.ip() != hub_v4.ip() && (has_lan || !v4.ip().is_private()) =>
                         {
                             Some((v4, rk, rsh))
                         }
@@ -1171,7 +1189,10 @@ pub fn pump_once(core: &mut AndroidCore, buf: &mut [u8]) {
                     &env,
                 );
                 if frame.is_empty() {
-                    alog!("pump_once: multi-hop GHOP1 frame exceeded GTF budget (env={})", env.len());
+                    alog!(
+                        "pump_once: multi-hop GHOP1 frame exceeded GTF budget (env={})",
+                        env.len()
+                    );
                 } else {
                     if !core.multi_hop_logged.swap(true, Ordering::Relaxed) {
                         alog!(
@@ -1450,8 +1471,7 @@ pub fn drain_once(core: &mut AndroidCore, buf: &mut [u8]) -> bool {
                     {
                         if let Some(gvpn_body) = inner.strip_prefix(MAGIC) {
                             if let Some(tun) = core.tun.as_mut() {
-                                let (accepted, _adv) =
-                                    open_to_tun(&core.state, gvpn_body, tun);
+                                let (accepted, _adv) = open_to_tun(&core.state, gvpn_body, tun);
                                 if accepted {
                                     core.rx_ctr.fetch_add(1, Ordering::Relaxed);
                                     core.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
@@ -1890,8 +1910,9 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_start(
             }
         }
         if !has_pinned {
-            if let Ok(builtin_hub) =
-                crate::ghost::net::directory::builtin().addr.parse::<std::net::SocketAddr>()
+            if let Ok(builtin_hub) = crate::ghost::net::directory::builtin()
+                .addr
+                .parse::<std::net::SocketAddr>()
             {
                 let builtin_hub = canonicalize_addr(builtin_hub);
                 *core.pinned_hub.lock() = Some(builtin_hub);

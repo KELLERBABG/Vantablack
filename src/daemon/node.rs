@@ -109,6 +109,12 @@ pub(crate) async fn run_node(
             std::env::set_var("GHOST_RACS", "1");
         }
     });
+    // The shard router owns the adaptive-RS decision, so it has to be told the
+    // regime before any traffic is sent: `ghost`/`vantablack` keep full
+    // RS(2,1), only single-path `fast`/`shielded` may drop the parity shard.
+    if let Some(r) = regime_policy {
+        shard_router.set_regime(r);
+    }
     let socks = std::env::var("GHOST_SOCKS5").is_ok() || regime_policy.is_some();
     let socks_port: u16 = regime_policy
         .map(|r| vantablack::ghost::v2::regime::effective_policy(r, 0, 1080).socks_port)
@@ -947,13 +953,34 @@ pub(crate) async fn run_node(
                     tracing::debug!(relays = n, "NAT: relay pinholes refreshed on mesh socket");
                 }
 
-                let rate = governor.apply(&nc.flow_controller, &router.live_path_rates());
+                // Per-peer shaping: every peer is shaped from its own measured
+                // path, so one slow link cannot throttle the whole node.
+                let mut samples: Vec<(String, Vec<f64>)> = Vec::with_capacity(connected.len());
+                for (fp, _addr) in &connected {
+                    let rate = router.path_rate_bps(fp);
+                    if rate > 0.0 {
+                        samples.push((fp.clone(), vec![rate]));
+                    }
+                }
+                let refs: Vec<(&str, &[f64])> = samples
+                    .iter()
+                    .map(|(fp, rates)| (fp.as_str(), rates.as_slice()))
+                    .collect();
+                let shaped = governor.apply_peers(&refs);
+                // Hand each peer its own share to the enforcement side, so the
+                // relay's `try_consume_transit_for` limits the peer that is
+                // actually over its rate instead of the whole node.
+                for (fp, rate_bps) in &shaped {
+                    nc.flow_controller.set_peer_rate_bps(fp, *rate_bps);
+                }
+                // The node-wide bucket is the operator ceiling, never the
+                // weakest path: it caps the aggregate, it does not shape a peer.
+                nc.flow_controller.set_transit_rate_bps(governor.ceiling_bps());
                 tracing::debug!(
-                    rate_bps = rate,
                     ceiling_bps = governor.ceiling_bps(),
-                    paths = governor.paths_seen(),
+                    shaped_peers = shaped.len(),
                     connected_peers = connected.len(),
-                    "Transit shaper retuned from measured path capacity"
+                    "Transit shaper retuned per peer from measured path capacity"
                 );
 
                 {
@@ -1989,6 +2016,20 @@ pub(crate) async fn run_node(
                                     }
                                     continue;
                                 }
+                            }
+                            // A fresh cache hit, or a stale answer once the
+                            // resolver has been silent for 1.8 s (RFC 8767),
+                            // is answered locally instead of costing a tunnel
+                            // round trip.
+                            if let vpn::client::DnsAction::Answer(reply) = client.dns_plan(
+                                &buf[..n],
+                                std::time::Instant::now(),
+                                Duration::from_millis(1800),
+                            ) {
+                                if let Ok(g) = tun.try_lock() {
+                                    let _ = TunDevice::write_packet(&*g, &reply);
+                                }
+                                continue;
                             }
                             let Some(wire) = vpn::client::seal_from_tun(&client, &buf[..n]) else {
                                 sleep(Duration::from_millis(2)).await;

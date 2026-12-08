@@ -683,6 +683,15 @@ impl VpnIngress {
         let tag_bytes = body.split_off(split);
         let mut tag = chacha20poly1305::Tag::default();
         tag.copy_from_slice(&tag_bytes);
+        // Two-stage anti-replay: `peek` before the AEAD and `commit` only after
+        // the tag verifies, so a forged packet cannot burn a window slot.
+        {
+            let mut rx = self.rx.lock();
+            let state = rx.entry((fingerprint.to_string(), epoch)).or_default();
+            if !state.guard.peek(ctr) {
+                return OpenOutcome::Replay;
+            }
+        }
         let nonce = tunnel_xnonce(epoch, ctr, &rand_seg);
         let cipher =
             chacha20poly1305::XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(key));
@@ -700,7 +709,7 @@ impl VpnIngress {
         let mut rx = self.rx.lock();
         let state = rx.entry((fingerprint.to_string(), epoch)).or_default();
         let advanced = ctr > state.v_max;
-        if !state.guard.check_and_update(ctr) {
+        if !state.guard.commit(ctr) {
             return OpenOutcome::Replay;
         }
         if advanced {
@@ -725,8 +734,10 @@ impl VpnIngress {
         }
         let mut rx = self.rx.lock();
         let state = rx.entry((fingerprint.to_string(), epoch)).or_default();
+        // v2 carries no AEAD of its own, so peek and commit are adjacent; the
+        // refusal path is identical to the v1 open.
         let advanced = ctr > state.v_max;
-        if !state.guard.check_and_update(ctr) {
+        if !state.guard.peek(ctr) || !state.guard.commit(ctr) {
             return OpenOutcome::Replay;
         }
         if advanced {
@@ -830,7 +841,11 @@ mod tests {
             ing.open(&key, "aa", 3, &wire),
             OpenOutcome::Replay
         ));
-        let mut tampered = wire.clone();
+        // Tamper detection is tested on a counter the guard has not seen: the
+        // two-stage open refuses a reused counter (`Replay`) *before* the AEAD,
+        // so reusing `wire`'s counter here would exercise the replay stage
+        // instead of the tag.
+        let mut tampered = seal_datagram(&key, 7, 17, &packet);
         tampered[TUNNEL_HDR_LEN + 2] ^= 0xFF; // flip a byte in the ciphertext body
         assert!(matches!(
             ing.open(&key, "aa", 3, &tampered),

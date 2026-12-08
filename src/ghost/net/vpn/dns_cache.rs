@@ -12,7 +12,11 @@
 //! - Only `QR=1`, `rcode=0` responses with at least one answer record are
 //!   stored. Errors are never cached.
 //! - The entry's lifetime is the **smallest** TTL of its answer records,
-//!   clamped to [`MAX_TTL`] seconds. Expired entries are never served.
+//!   clamped to [`MAX_TTL`] seconds. Expired entries are never served by the
+//!   fresh path ([`DnsCache::answer`]); they are retained for RFC 8767
+//!   serve-stale ([`DnsCache::answer_stale`]), which stamps [`STALE_TTL`] and
+//!   gives up [`MAX_STALE_AGE`] after expiry. Retention stays bounded because
+//!   the LRU cap is unchanged.
 //! - Served TTLs are the stored TTLs minus the entry's age (never 0, never
 //!   more than stored) so a downstream cache cannot outlive the authority.
 //!   `OPT` (41), `TSIG` (250) and `TKEY` (249) pseudo-records keep their
@@ -37,6 +41,12 @@ pub const DEFAULT_CAPACITY: usize = 4096;
 pub const MAX_RESPONSE_LEN: usize = 1400;
 /// Upper bound for an entry's lifetime, whatever the authority says.
 pub const MAX_TTL: u32 = 300;
+/// TTL stamped on a served-stale answer (RFC 8767 §4): short enough that no
+/// downstream cache treats it as fresh data.
+pub const STALE_TTL: u32 = 30;
+/// How long past expiry an entry may still be served stale (RFC 8767 asks for a
+/// configurable, finite maximum; one day is the conservative end).
+pub const MAX_STALE_AGE: u32 = 86_400;
 /// OPT / TSIG / TKEY: the TTL field is not a lifetime.
 const PSEUDO_TYPES: [u16; 3] = [41, 249, 250];
 
@@ -64,6 +74,7 @@ pub struct DnsCache {
     misses: AtomicU64,
     stores: AtomicU64,
     evictions: AtomicU64,
+    stale_served: AtomicU64,
 }
 
 impl Default for DnsCache {
@@ -85,6 +96,7 @@ impl DnsCache {
             misses: AtomicU64::new(0),
             stores: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
+            stale_served: AtomicU64::new(0),
         }
     }
 
@@ -109,7 +121,9 @@ impl DnsCache {
         };
         let age = now.saturating_duration_since(entry.inserted).as_secs() as u32;
         if age >= entry.lifetime {
-            entries.remove(&key);
+            // Retained rather than removed: RFC 8767 serve-stale needs the
+            // expired answer, and the LRU cap already bounds memory. The fresh
+            // path still never serves it.
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -127,6 +141,49 @@ impl DnsCache {
         }
         self.hits.fetch_add(1, Ordering::Relaxed);
         Some(out)
+    }
+
+    /// Serves an **expired** entry for `query` with [`STALE_TTL`], RFC 8767
+    /// serve-stale. Returns `None` when the entry is still fresh (the caller's
+    /// normal [`DnsCache::answer`] path owns that), was never cacheable, or is
+    /// past [`MAX_STALE_AGE`]. Only NOERROR answers are ever in the map, so an
+    /// error can never be served stale.
+    pub fn answer_stale(&self, query: &[u8]) -> Option<Vec<u8>> {
+        self.answer_stale_at(query, Instant::now())
+    }
+
+    fn answer_stale_at(&self, query: &[u8], now: Instant) -> Option<Vec<u8>> {
+        let (key, _) = parse_question(query)?;
+        if query.len() < 12 {
+            return None;
+        }
+        let mut entries = self.entries.lock();
+        let entry = entries.get_mut(&key)?;
+        let age = now.saturating_duration_since(entry.inserted).as_secs() as u32;
+        if age < entry.lifetime {
+            return None; // fresh: not this path
+        }
+        if age.saturating_sub(entry.lifetime) > MAX_STALE_AGE {
+            entries.remove(&key);
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        entry.last_used = now;
+        let mut out = entry.response.clone();
+        out[0] = query[0];
+        out[1] = query[1];
+        for &(off, _) in &entry.ttls {
+            if let Some(slot) = out.get_mut(off..off + 4) {
+                slot.copy_from_slice(&STALE_TTL.to_be_bytes());
+            }
+        }
+        self.stale_served.fetch_add(1, Ordering::Relaxed);
+        Some(out)
+    }
+
+    /// Number of stale answers served.
+    pub fn stale_served(&self) -> u64 {
+        self.stale_served.load(Ordering::Relaxed)
     }
 
     /// Caches a resolver response if (and only if) it is a cacheable answer.
@@ -187,7 +244,7 @@ impl DnsCache {
     }
 
     #[cfg(test)]
-    fn age_all(&self, by: std::time::Duration) {
+    pub(crate) fn age_all(&self, by: std::time::Duration) {
         let mut entries = self.entries.lock();
         for entry in entries.values_mut() {
             entry.inserted = entry.inserted.checked_sub(by).unwrap_or(entry.inserted);
@@ -253,6 +310,13 @@ fn parse_name(m: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
         name.push(b'.');
         off = end;
     }
+}
+
+/// The cache key of a query or response, exposed so a client-side caller can
+/// key its own outstanding-query table without duplicating the parser.
+pub(crate) fn question_signature(m: &[u8]) -> Option<(Vec<u8>, u16, u16)> {
+    let (key, _) = parse_question(m)?;
+    Some((key.name, key.qtype, key.qclass))
 }
 
 fn parse_question(m: &[u8]) -> Option<(Key, usize)> {
@@ -327,7 +391,20 @@ mod tests {
 
     /// Builds `example.com. A/IN` query with `id`.
     fn query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
-        let mut m = vec![id.to_be_bytes()[0], id.to_be_bytes()[1], 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        let mut m = vec![
+            id.to_be_bytes()[0],
+            id.to_be_bytes()[1],
+            0x01,
+            0x00,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
         for label in name.split('.').filter(|l| !l.is_empty()) {
             m.push(label.len() as u8);
             m.extend_from_slice(label.as_bytes());
@@ -345,7 +422,7 @@ mod tests {
         m[3] = 0x80; // RA=1, rcode=0
         m[6] = 0;
         m[7] = 1; // ancount = 1
-        // answer: compressed name pointer to offset 12
+                  // answer: compressed name pointer to offset 12
         m.extend_from_slice(&[0xC0, 0x0C]);
         m.extend_from_slice(&qtype.to_be_bytes());
         m.extend_from_slice(&1u16.to_be_bytes());
@@ -365,7 +442,11 @@ mod tests {
         let q = query(7, "cdn.example.com", 1);
         let out = c.answer(&q).expect("cache hit");
         assert_eq!(&out[0..2], &7u16.to_be_bytes(), "ID must be the caller's");
-        assert_eq!(out[12..], resp[12..], "everything but the ID/TTL is verbatim");
+        assert_eq!(
+            out[12..],
+            resp[12..],
+            "everything but the ID/TTL is verbatim"
+        );
         assert_eq!(u16::from_be_bytes([out[6], out[7]]), 1);
         let (hits, misses, stores_, _) = c.stats();
         assert_eq!((hits, misses, stores_), (1, 0, 1));
@@ -395,14 +476,24 @@ mod tests {
         c.age_all(std::time::Duration::from_secs(10));
         let aged = c.answer(&query(3, "a.example.com", 1)).unwrap();
         let left = u32::from_be_bytes(aged[ttl_off..ttl_off + 4].try_into().unwrap());
-        assert!((1..=20).contains(&left), "age must be subtracted, got {left}");
+        assert!(
+            (1..=20).contains(&left),
+            "age must be subtracted, got {left}"
+        );
 
         c.age_all(std::time::Duration::from_secs(60));
         assert!(
             c.answer(&query(4, "a.example.com", 1)).is_none(),
             "expired entry must miss"
         );
-        assert!(c.is_empty(), "expired entry is dropped");
+        assert!(
+            !c.is_empty(),
+            "expired entry is retained for RFC 8767 serve-stale (bounded by the LRU cap)"
+        );
+        assert!(
+            c.answer_stale(&query(5, "a.example.com", 1)).is_some(),
+            "and only the stale path may serve it"
+        );
     }
 
     #[test]
@@ -483,6 +574,53 @@ mod tests {
             &opt_flags[..],
             "OPT flags must never be rewritten"
         );
+    }
+
+    #[test]
+    fn an_expired_answer_is_served_stale_with_a_short_ttl() {
+        let c = DnsCache::new();
+        c.store(&response(1, "stale.example.com", 1, 5, [9, 9, 9, 9]));
+        c.age_all(std::time::Duration::from_secs(60));
+
+        let q = query(77, "stale.example.com", 1);
+        assert!(c.answer(&q).is_none(), "the strict path still misses");
+        let out = c.answer_stale(&q).expect("serve-stale");
+        assert_eq!(&out[0..2], &77u16.to_be_bytes(), "caller's transaction ID");
+        let ttl_off = answer_ttl_offset("stale.example.com");
+        assert_eq!(
+            u32::from_be_bytes(out[ttl_off..ttl_off + 4].try_into().unwrap()),
+            STALE_TTL
+        );
+        assert_eq!(c.stale_served(), 1);
+        assert_eq!(c.len(), 1, "serving stale keeps the entry");
+    }
+
+    #[test]
+    fn the_stale_path_never_touches_a_fresh_entry() {
+        let c = DnsCache::new();
+        c.store(&response(1, "fresh.example.com", 1, 60, [1, 2, 3, 4]));
+        let q = query(9, "fresh.example.com", 1);
+        assert!(c.answer_stale(&q).is_none());
+        assert!(c.answer(&q).is_some());
+        assert_eq!(c.stale_served(), 0);
+    }
+
+    #[test]
+    fn stale_service_ends_at_the_horizon_and_errors_are_never_stale() {
+        let c = DnsCache::new();
+        c.store(&response(1, "old.example.com", 1, 5, [1, 1, 1, 1]));
+        c.age_all(std::time::Duration::from_secs(MAX_STALE_AGE as u64 + 60));
+        assert!(c.answer_stale(&query(2, "old.example.com", 1)).is_none());
+        assert!(c.is_empty(), "past the horizon the entry is dropped");
+
+        // NXDOMAIN was never stored, so it cannot be served stale either.
+        let c = DnsCache::new();
+        let mut nx = response(1, "gone.example.com", 1, 60, [1, 1, 1, 1]);
+        nx[3] = 0x83;
+        c.store(&nx);
+        c.age_all(std::time::Duration::from_secs(600));
+        assert!(c.answer_stale(&query(2, "gone.example.com", 1)).is_none());
+        assert_eq!(c.len(), 0);
     }
 
     #[test]

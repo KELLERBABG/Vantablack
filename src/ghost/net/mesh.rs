@@ -846,6 +846,32 @@ pub struct AdaptiveShardRouter {
     path_metrics: Arc<DashMap<String, PathMetrics>>,
     min_fitness: f64,
     data_shards: usize,
+    ///`ghost`/`vantablack` keep full RS(2,1); `fast`/`shielded` may drop the
+    /// parity shard on one measured clean path (see [`l4_rs::ParityPolicy`]).
+    regime: std::sync::atomic::AtomicU8,
+    parity: parking_lot::Mutex<l4_rs::ParityPolicy>,
+}
+
+fn regime_code(regime: crate::ghost::v2::regime::Regime) -> u8 {
+    use crate::ghost::v2::regime::Regime;
+    match regime {
+        Regime::Fast => 0,
+        Regime::Shielded => 1,
+        Regime::Ghost => 2,
+        Regime::Vantablack => 3,
+    }
+}
+
+fn regime_from_code(code: u8) -> crate::ghost::v2::regime::Regime {
+    use crate::ghost::v2::regime::Regime;
+    match code {
+        0 => Regime::Fast,
+        1 => Regime::Shielded,
+        3 => Regime::Vantablack,
+        // An unknown code is treated as the conservative default, never as a
+        // reading that would let parity be dropped.
+        _ => Regime::Ghost,
+    }
 }
 
 impl Default for AdaptiveShardRouter {
@@ -854,6 +880,12 @@ impl Default for AdaptiveShardRouter {
             path_metrics: Arc::new(DashMap::new()),
             min_fitness: 0.3,
             data_shards: 2, // RS(2,1): need 2 of 3
+            // The product's default mode is `ghost`; parity stays on until a
+            // caller states otherwise.
+            regime: std::sync::atomic::AtomicU8::new(regime_code(
+                crate::ghost::v2::regime::Regime::Ghost,
+            )),
+            parity: parking_lot::Mutex::new(l4_rs::ParityPolicy::new()),
         }
     }
 }
@@ -862,6 +894,51 @@ impl AdaptiveShardRouter {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// State which regime this node is running, so the parity policy can refuse
+    /// to weaken `ghost`/`vantablack` (their loss resilience is a product claim)
+    /// and may drop parity on `fast`/`shielded`.
+    pub fn set_regime(&self, regime: crate::ghost::v2::regime::Regime) {
+        self.regime
+            .store(regime_code(regime), std::sync::atomic::Ordering::Relaxed);
+        if self.full_rs_required() {
+            // Restore on the next send, not after the next measurement.
+            self.parity
+                .lock()
+                .observe(l4_rs::PARITY_RESTORE_ABOVE, 0, true);
+        }
+    }
+
+    pub fn regime(&self) -> crate::ghost::v2::regime::Regime {
+        regime_from_code(self.regime.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn full_rs_required(&self) -> bool {
+        self.regime().timing_hardened()
+    }
+
+    /// Distinct usable paths: measured, fresh and above the fitness floor.
+    fn usable_paths(&self) -> usize {
+        self.path_metrics
+            .iter()
+            .filter(|m| m.measured() && m.fitness() >= self.min_fitness)
+            .count()
+    }
+
+    /// Feed the parity policy after a measurement. Only real measurements move
+    /// it — a burst of sends cannot satisfy the hysteresis on its own.
+    fn refresh_parity(&self, loss_rate: f64) {
+        let paths = self.usable_paths();
+        self.parity
+            .lock()
+            .observe(loss_rate, paths, self.full_rs_required());
+    }
+
+    /// Current parity decision for the primary path (pure read).
+    pub fn parity_mode(&self) -> l4_rs::ParityMode {
+        self.parity.lock().mode()
+    }
+
     pub fn record_success(&self, peer_fp: &str, rtt_us: f64) {
         let mut metrics = self.path_metrics.entry(peer_fp.to_string()).or_default();
         metrics.observe_rtt(rtt_us);
@@ -873,6 +950,9 @@ impl AdaptiveShardRouter {
             metrics.rate_bps(),
             metrics.fitness()
         );
+        let loss = metrics.loss_rate;
+        drop(metrics);
+        self.refresh_parity(loss);
     }
 
     pub fn record_loss(&self, peer_fp: &str) {
@@ -882,11 +962,17 @@ impl AdaptiveShardRouter {
             "Path loss to {}: loss_rate={:.2}",
             peer_fp, metrics.loss_rate
         );
+        let loss = metrics.loss_rate;
+        drop(metrics);
+        self.refresh_parity(loss);
     }
 
     pub fn record_delivery(&self, peer_fp: &str, bytes: u64, elapsed: Duration) {
         let mut metrics = self.path_metrics.entry(peer_fp.to_string()).or_default();
         metrics.observe_delivery(bytes, elapsed);
+        let loss = metrics.loss_rate;
+        drop(metrics);
+        self.refresh_parity(loss);
     }
 
     pub fn live_path_rates(&self) -> Vec<f64> {
@@ -1020,7 +1106,15 @@ impl AdaptiveShardRouter {
         shard_count: usize,
     ) -> Vec<ShardRoute> {
         let fitness = self.path_fitness(primary_fp);
-        (0..shard_count.min(3))
+        // Adaptive RS(2,1): on one clean path in a soft regime the codeword is
+        // sent as its two data shards, so the parity shard costs no uplink. The
+        // receiver is unchanged — it assembles from any two of three, and
+        // `l4_rs::reconstruct` fills the missing parity.
+        let wanted = match self.parity_mode() {
+            l4_rs::ParityMode::DataOnly => shard_count.min(2),
+            l4_rs::ParityMode::Full => shard_count.min(3),
+        };
+        (0..wanted)
             .map(|idx| ShardRoute {
                 peer_fingerprint: primary_fp.to_string(),
                 shard_index: idx as u8,
@@ -1864,6 +1958,78 @@ mod tests {
 
         tft.forwarded_for("abusive_leecher", 11_000_000);
         assert!(tft.should_evict("abusive_leecher").await);
+    }
+
+    #[test]
+    fn adaptive_parity_needs_a_soft_regime_and_a_single_clean_path() {
+        use crate::ghost::v2::regime::Regime;
+
+        let router = AdaptiveShardRouter::new();
+        assert_eq!(router.regime(), Regime::Ghost);
+        for _ in 0..8 {
+            router.record_success("only", 20_000.0);
+        }
+        assert_eq!(
+            router.parity_mode(),
+            l4_rs::ParityMode::Full,
+            "the default ghost regime keeps all three shards"
+        );
+        assert_eq!(router.assign_shards_to_primary("only", 3).len(), 3);
+
+        router.set_regime(Regime::Fast);
+        for _ in 0..3 {
+            router.record_success("only", 20_000.0);
+        }
+        assert_eq!(
+            router.assign_shards_to_primary("only", 3).len(),
+            2,
+            "one clean measured path in a soft regime drops the parity shard"
+        );
+        assert_eq!(
+            router
+                .assign_shards_to_primary("only", 3)
+                .iter()
+                .map(|r| r.shard_index)
+                .collect::<Vec<_>>(),
+            vec![0, 1],
+            "the two data shards are the ones kept"
+        );
+
+        router.record_success("second", 22_000.0);
+        assert_eq!(
+            router.parity_mode(),
+            l4_rs::ParityMode::Full,
+            "a second path restores parity immediately"
+        );
+        assert_eq!(router.assign_shards_to_primary("only", 3).len(), 3);
+    }
+
+    #[test]
+    fn a_loss_event_restores_parity_at_once() {
+        use crate::ghost::v2::regime::Regime;
+
+        let router = AdaptiveShardRouter::new();
+        router.set_regime(Regime::Shielded);
+        for _ in 0..3 {
+            router.record_success("p", 20_000.0);
+        }
+        assert_eq!(router.assign_shards_to_primary("p", 3).len(), 2);
+        router.record_loss("p");
+        assert_eq!(
+            router.assign_shards_to_primary("p", 3).len(),
+            3,
+            "one loss observation turns the parity shard back on"
+        );
+
+        router.set_regime(Regime::Vantablack);
+        for _ in 0..8 {
+            router.record_success("p", 20_000.0);
+        }
+        assert_eq!(
+            router.assign_shards_to_primary("p", 3).len(),
+            3,
+            "vantablack never drops the parity shard"
+        );
     }
 
     #[test]

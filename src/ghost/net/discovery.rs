@@ -182,6 +182,17 @@ fn encode_socket_addr(buf: &mut Vec<u8>, addr: SocketAddr) {
     buf.extend_from_slice(&addr.port().to_be_bytes());
 }
 
+/// Read exactly `n` bytes at `at` and advance it.
+///
+/// `at + n` is computed checked and the slice is taken with `get`, so a
+/// truncated or length-mangled descriptor yields `None` instead of panicking.
+fn take<'a>(bytes: &'a [u8], at: &mut usize, n: usize) -> Option<&'a [u8]> {
+    let end = at.checked_add(n)?;
+    let slice = bytes.get(*at..end)?;
+    *at = end;
+    Some(slice)
+}
+
 fn decode_socket_addr(bytes: &[u8], at: &mut usize) -> Option<SocketAddr> {
     let ip_ver = *bytes.get(*at)?;
     *at = at.checked_add(1)?;
@@ -540,24 +551,19 @@ impl PeerDescriptorV2 {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 4 + 32 + 32 + 16 + 7 + 1 + 2 + 1 + 1 + 1 + 8 + 64
-            || &bytes[..4] != Self::MAGIC
-        {
+        if bytes.get(..4)? != Self::MAGIC.as_slice() {
             return None;
         }
         let mut at: usize = 4;
 
-        let ed25519_pk: [u8; 32] = bytes.get(at..at + 32)?.try_into().ok()?;
-        at += 32;
-        let pq_commitment: [u8; 32] = bytes.get(at..at + 32)?.try_into().ok()?;
-        at += 32;
-        let ml_kem_hash: [u8; 16] = bytes.get(at..at + 16)?.try_into().ok()?;
-        at += 16;
+        let ed25519_pk: [u8; 32] = take(bytes, &mut at, 32)?.try_into().ok()?;
+        let pq_commitment: [u8; 32] = take(bytes, &mut at, 32)?.try_into().ok()?;
+        let ml_kem_hash: [u8; 16] = take(bytes, &mut at, 16)?.try_into().ok()?;
 
         let endpoint = decode_socket_addr(bytes, &mut at)?;
 
         let lan_count = *bytes.get(at)? as usize;
-        at += 1;
+        at = at.checked_add(1)?;
         if lan_count > MAX_LAN_ENDPOINTS {
             return None;
         }
@@ -566,32 +572,26 @@ impl PeerDescriptorV2 {
             lan_endpoints.push(decode_socket_addr(bytes, &mut at)?);
         }
 
-        let mesh_port = u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?);
-        at += 2;
+        let mesh_port = u16::from_be_bytes(take(bytes, &mut at, 2)?.try_into().ok()?);
         let nat_type = *bytes.get(at)?;
-        at += 1;
+        at = at.checked_add(1)?;
         let capabilities = *bytes.get(at)?;
-        at += 1;
+        at = at.checked_add(1)?;
 
         let has_ice = *bytes.get(at)?;
-        at += 1;
+        at = at.checked_add(1)?;
         let ice_offer = match has_ice {
             0 => None,
             1 => {
-                let len = u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?) as usize;
-                at += 2;
-                let end = at.checked_add(len)?;
-                let s = std::str::from_utf8(bytes.get(at..end)?).ok()?.to_string();
-                at = end;
-                Some(s)
+                let len = u16::from_be_bytes(take(bytes, &mut at, 2)?.try_into().ok()?) as usize;
+                let raw = take(bytes, &mut at, len)?;
+                Some(std::str::from_utf8(raw).ok()?.to_string())
             }
             _ => return None,
         };
 
-        let timestamp = u64::from_be_bytes(bytes.get(at..at + 8)?.try_into().ok()?);
-        at += 8;
-        let signature: [u8; 64] = bytes.get(at..at + 64)?.try_into().ok()?;
-        at += 64;
+        let timestamp = u64::from_be_bytes(take(bytes, &mut at, 8)?.try_into().ok()?);
+        let signature: [u8; 64] = take(bytes, &mut at, 64)?.try_into().ok()?;
 
         if at != bytes.len() {
             return None;

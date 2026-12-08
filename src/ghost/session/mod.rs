@@ -820,11 +820,26 @@ impl Session {
         self.ratchet_in_progress.store(false, Ordering::Relaxed);
     }
 
-    pub fn check_inbound(&self, counter: u64) -> bool {
+    /// Would `counter` be accepted? Non-mutating, so a packet that then fails
+    /// authentication leaves the replay window untouched.
+    pub fn peek_inbound(&self, epoch: u64, counter: u64) -> bool {
         self.guard
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .check_and_update(counter)
+            .peek_epoch(epoch, counter)
+    }
+
+    /// Advances the window for a counter that has already authenticated.
+    pub fn commit_inbound(&self, epoch: u64, counter: u64) -> bool {
+        self.guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .commit_epoch(epoch, counter)
+    }
+
+    pub fn check_inbound(&self, counter: u64) -> bool {
+        let epoch = self.guard.lock().unwrap_or_else(|e| e.into_inner()).epoch;
+        self.commit_inbound(epoch, counter)
     }
 
     pub fn is_valid(&self) -> bool {

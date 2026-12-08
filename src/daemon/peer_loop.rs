@@ -705,10 +705,25 @@ pub(crate) async fn handle_pkt(
         let key = cand.master_key;
         let sh = cand.session_hash;
         let role = cand.role;
+        // Replay refusal happens per candidate and before the AEAD: a replayed
+        // or out-of-window counter must not cost a decryption, but one
+        // candidate's window must never decide the frame for the others.
+        let is_retired = v2.is_some_and(|meta| {
+            node.sessions
+                .get(&peer_fp)
+                .is_some_and(|s| meta.epoch < s.epoch())
+        });
+
         let plain = if v2.is_some_and(|meta| meta.shardsec) {
             let wire_matches = wire_session_hash.is_some_and(|wire| wire == cand.session_hash);
             if wire_matches {
                 if let Some(sess) = node.sessions.get(&cand.peer_fp) {
+                    if !is_retired
+                        && !sess.peek_inbound(v2.map(|m| m.epoch).unwrap_or(0), ctr)
+                    {
+                        tracing::debug!(peer = %peer_fp, counter = ctr, "replay refused before AEAD");
+                        continue;
+                    }
                     let epoch = v2.map(|m| m.epoch).unwrap_or(0);
                     let ours = cand.role.seal_direction();
                     for direction in [ours.peer_direction(), ours] {
@@ -727,6 +742,10 @@ pub(crate) async fn handle_pkt(
             let Some(sess) = node.sessions.get(&cand.peer_fp) else {
                 continue;
             };
+            if !is_retired && !sess.peek_inbound(v2.map(|m| m.epoch).unwrap_or(0), ctr) {
+                tracing::debug!(peer = %peer_fp, counter = ctr, "replay refused before AEAD");
+                continue;
+            }
             let Some(plain) = open_received_frame(cand, &sess, data, ctr, v2) else {
                 continue;
             };
@@ -750,16 +769,11 @@ pub(crate) async fn handle_pkt(
             }
         }
 
-        let is_retired = v2.is_some_and(|meta| {
-            node.sessions
-                .get(&peer_fp)
-                .is_some_and(|s| meta.epoch < s.epoch())
-        });
         if !is_retired {
             let accepted = node
                 .sessions
                 .get(&peer_fp)
-                .map(|s| s.check_inbound(ctr))
+                .map(|s| s.commit_inbound(v2.map(|m| m.epoch).unwrap_or(0), ctr))
                 .unwrap_or(false);
             if !accepted {
                 tracing::debug!(peer = %peer_fp, counter = ctr, "Replay/out-of-window frame dropped");

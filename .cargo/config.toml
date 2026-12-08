@@ -9,3 +9,20 @@
 # CARGO_TARGET_DIR to a space-free directory for that build only, e.g.:
 #
 #   CARGO_TARGET_DIR=C:/build cargo build
+
+# ── Opt-in CPU tuning ────────────────────────────────────────────────────────
+#
+# `cargo build-v3` produces the release build with `-C target-cpu=x86-64-v3`
+# (AVX2/FMA/BMI2). It is an alias rather than a profile or a default flag on
+# purpose: the distributed binaries must keep running on baseline x86-64, and a
+# v3 binary faults with SIGILL on anything older than Haswell/Excavator. Use it
+# for a node you own, benchmark it, and ship the default build.
+#
+# Cargo lets an exported RUSTFLAGS override `build.rustflags` from config, so on
+# a shell that already sets RUSTFLAGS this alias is silently a plain release
+# build. `scripts/build-v3.sh` appends the flag instead and is the form to use
+# there; it runs the same `cargo build --release`.
+#
+# See docs/BUILDING.md.
+[alias]
+build-v3 = 'build --release --config build.rustflags=["-C","target-cpu=x86-64-v3"]'

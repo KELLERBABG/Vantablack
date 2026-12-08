@@ -500,6 +500,15 @@ async fn run_exit(socket: Arc<UdpSocket>) -> Result<(), Box<dyn std::error::Erro
             };
             let tx_ctr = (current_cycle * 10 + 2) as u32;
 
+            // Peek before the AEAD so a replayed counter is refused without a
+            // decryption; the window is committed only after the tag verifies.
+            if !session_guard.peek(tx_ctr) {
+                replay_blocked_total = replay_blocked_total.saturating_add(1);
+                println!("!!! [EXIT REPLAY DEFENSE ALERT #{}] REPLAY ATTACK BLOCKED! Counter {} already registered in sliding window bitmask. Packet dropped before AEAD.",
+                    replay_blocked_total, tx_ctr);
+                continue;
+            }
+
             let (decrypted_target, corrupted_shard) = dec_join_tamper_resistant(
                 &active_key,
                 tx_ctr,
@@ -512,7 +521,7 @@ async fn run_exit(socket: Arc<UdpSocket>) -> Result<(), Box<dyn std::error::Erro
                 println!("!!! [EXIT SECURITY ALERT] BYZANTINE DATA CORRUPTION DETECTED ON INBOUND SHARD #{}! Discarded forged shard; authenticated & reconstructed via valid shards.", bad_idx);
             }
 
-            if !session_guard.check_and_update(tx_ctr) {
+            if !session_guard.commit(tx_ctr) {
                 replay_blocked_total = replay_blocked_total.saturating_add(1);
                 println!("!!! [EXIT REPLAY DEFENSE ALERT #{}] REPLAY ATTACK BLOCKED! Counter {} already registered in sliding window bitmask. Packet dropped.",
                     replay_blocked_total, tx_ctr);
@@ -1088,6 +1097,8 @@ async fn run_client(socket: Arc<UdpSocket>) -> Result<(), Box<dyn std::error::Er
         let mut byzantine_msg = String::new();
         let status = if rx_count >= 2 {
             let return_ctr = tx_ctr.wrapping_add(1);
+            // Peek before the AEAD; commit only once the tag verifies below.
+            let early_replay = !client_session_guard.peek(return_ctr);
             let (decrypted, corrupted_idx) = dec_join_tamper_resistant(
                 &session_key,
                 return_ctr,
@@ -1104,7 +1115,7 @@ async fn run_client(socket: Arc<UdpSocket>) -> Result<(), Box<dyn std::error::Er
                 byzantine_msg = alert;
             }
 
-            let is_replay = !client_session_guard.check_and_update(return_ctr);
+            let is_replay = early_replay || !client_session_guard.commit(return_ctr);
             if is_replay {
                 replay_attacks_blocked = replay_attacks_blocked.saturating_add(1);
                 println!("!!! [CLIENT REPLAY ALERT #{}] Replayed counter {} rejected by L6 Sliding Window!", replay_attacks_blocked, return_ctr);

@@ -338,7 +338,11 @@ mod tests {
             } => {
                 assert_eq!(next_hop, SocketAddr::V4(exit));
                 assert_eq!(remaining_hops, 0);
-                assert!(pc_tbl.record_forward(circuit_id, "laptop-fp".into(), SocketAddr::V4(laptop)));
+                assert!(pc_tbl.record_forward(
+                    circuit_id,
+                    "laptop-fp".into(),
+                    SocketAddr::V4(laptop)
+                ));
                 next_envelope
             }
             _ => panic!("expected Forward at PC"),

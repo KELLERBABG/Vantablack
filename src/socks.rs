@@ -504,12 +504,15 @@ pub async fn handle_socks5_connection(
             .await;
         }
         None => {
-            send3_mixed(
+            // The parity decision is the runtime one: full RS(2,1) unless the
+            // single path is clean and the regime allows the bypass.
+            crate::daemon::framing::send3_mixed_shards(
                 Arc::clone(&nn.socket),
                 &first_hop_addr,
                 &connect_ctx,
                 &f,
                 &tag,
+                shard_router_proxy.parity_mode().shard_count(),
             )
             .await
         }
