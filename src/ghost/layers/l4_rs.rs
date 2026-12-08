@@ -253,7 +253,7 @@ pub fn encode_aont_rs21(data: &[u8]) -> Vec<Vec<u8>> {
 
 pub fn decode_aont_rs21(shards: &mut [Option<Vec<u8>>]) -> Option<Vec<u8>> {
     reconstruct(shards).ok()?;
-    let d0 = shards.get(0)?.as_ref()?;
+    let d0 = shards.first()?.as_ref()?;
     let d1 = shards.get(1)?.as_ref()?;
     let total = d0.len().checked_add(d1.len())?;
     let mut framed = Vec::with_capacity(total);

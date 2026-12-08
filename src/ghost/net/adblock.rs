@@ -552,11 +552,11 @@ fn udp_checksum(src_ip: [u8; 4], dst_ip: [u8; 4], udp_segment: &[u8]) -> u16 {
     sum = sum.saturating_add(17u32); // UDP proto
     sum = sum.saturating_add(udp_segment.len() as u32);
 
-    let mut chunks = udp_segment.chunks_exact(2);
-    for chunk in &mut chunks {
-        sum = sum.saturating_add(u16::from_be_bytes([chunk[0], chunk[1]]) as u32);
+    let (chunks, remainder) = udp_segment.as_chunks::<2>();
+    for chunk in chunks {
+        sum = sum.saturating_add(u16::from_be_bytes(*chunk) as u32);
     }
-    if let [odd] = chunks.remainder() {
+    if let [odd] = remainder {
         sum = sum.saturating_add((*odd as u32) << 8);
     }
     while sum >> 16 != 0 {

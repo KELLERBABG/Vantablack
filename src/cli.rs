@@ -16,9 +16,7 @@ pub fn handle_cli_args() -> Option<anyhow::Result<()>> {
     apply_global_flags(&args);
     // `get` rather than `args[1]`: the index arithmetic behind a constant index
     // is what keller-verify reported as a reachable overflow here.
-    let Some(command) = args.get(1) else {
-        return None;
-    };
+    let command = args.get(1)?;
     match command.as_str() {
         "split-key" | "split_key" => {
             let secret = if args.len() >= 3 {

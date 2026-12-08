@@ -860,11 +860,11 @@ fn fix_checksums(pkt: &mut [u8], ihl: usize, is_tcp: bool) {
 
 fn internet_checksum(buf: &[u8]) -> u16 {
     let mut sum = 0u32;
-    let mut chunks = buf.chunks_exact(2);
-    for chunk in &mut chunks {
-        sum = sum.saturating_add(u16::from_be_bytes([chunk[0], chunk[1]]) as u32);
+    let (chunks, remainder) = buf.as_chunks::<2>();
+    for chunk in chunks {
+        sum = sum.saturating_add(u16::from_be_bytes(*chunk) as u32);
     }
-    if let [odd] = chunks.remainder() {
+    if let [odd] = remainder {
         sum = sum.saturating_add((*odd as u32) << 8);
     }
     while sum >> 16 != 0 {

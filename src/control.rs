@@ -42,11 +42,7 @@ fn open_url_in_browser(url: &str) {
     let _ = std::process::Command::new("open").arg(url).spawn();
     #[cfg(target_os = "linux")]
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    #[cfg(not(any(
-        target_os = "windows",
-        target_os = "macos",
-        target_os = "linux"
-    )))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     let _ = url; // no browser on a headless/Android node
 }
 
@@ -1080,18 +1076,19 @@ pub fn spawn_control_center(
                                                 consumer::ROUTE_MODE_SYSTEM_VPN => vpn_available,
                                                 _ => socks_listening,
                                             };
-                                        let exit_gateways: Vec<serde_json::Value> = vantablack::ghost::net::directory::BUILTIN
-                                            .iter()
-                                            .map(|g| {
-                                                // Name and region only: the address never
-                                                // leaves the process towards the UI.
-                                                serde_json::json!({
-                                                    "label": g.name(),
-                                                    "region": g.region(),
-                                                    "builtin": true
+                                        let exit_gateways: Vec<serde_json::Value> =
+                                            vantablack::ghost::net::directory::BUILTIN
+                                                .iter()
+                                                .map(|g| {
+                                                    // Name and region only: the address never
+                                                    // leaves the process towards the UI.
+                                                    serde_json::json!({
+                                                        "label": g.name(),
+                                                        "region": g.region(),
+                                                        "builtin": true
+                                                    })
                                                 })
-                                            })
-                                            .collect();
+                                                .collect();
                                         let mut body_val = serde_json::json!({
                                             "version": env!("CARGO_PKG_VERSION"),
                                             "connected": is_conn,

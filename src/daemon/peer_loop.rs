@@ -718,9 +718,7 @@ pub(crate) async fn handle_pkt(
             let wire_matches = wire_session_hash.is_some_and(|wire| wire == cand.session_hash);
             if wire_matches {
                 if let Some(sess) = node.sessions.get(&cand.peer_fp) {
-                    if !is_retired
-                        && !sess.peek_inbound(v2.map(|m| m.epoch).unwrap_or(0), ctr)
-                    {
+                    if !is_retired && !sess.peek_inbound(v2.map(|m| m.epoch).unwrap_or(0), ctr) {
                         tracing::debug!(peer = %peer_fp, counter = ctr, "replay refused before AEAD");
                         continue;
                     }
@@ -977,7 +975,9 @@ pub(crate) async fn handle_pkt(
                                 } else if let Some(body) =
                                     gvpn_payload.strip_prefix(VPN_PAYLOAD_MAGIC)
                                 {
-                                    hub.handle_tunnel_payload(&eff_fp, &eff_key, eff_sh, body, *src);
+                                    hub.handle_tunnel_payload(
+                                        &eff_fp, &eff_key, eff_sh, body, *src,
+                                    );
                                 }
                             }
                         }

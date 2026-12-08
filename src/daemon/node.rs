@@ -975,7 +975,8 @@ pub(crate) async fn run_node(
                 }
                 // The node-wide bucket is the operator ceiling, never the
                 // weakest path: it caps the aggregate, it does not shape a peer.
-                nc.flow_controller.set_transit_rate_bps(governor.ceiling_bps());
+                nc.flow_controller
+                    .set_transit_rate_bps(governor.ceiling_bps());
                 tracing::debug!(
                     ceiling_bps = governor.ceiling_bps(),
                     shaped_peers = shaped.len(),
@@ -1844,10 +1845,9 @@ pub(crate) async fn run_node(
                                 Vec::with_capacity(VPN_PAYLOAD_MAGIC.len() + u.wire.len());
                             inner.extend_from_slice(VPN_PAYLOAD_MAGIC);
                             inner.extend_from_slice(&u.wire);
-                            let ret =
-                                vantablack::ghost::net::vpn::relay_hop::build_return_envelope(
-                                    cid, &inner,
-                                );
+                            let ret = vantablack::ghost::net::vpn::relay_hop::build_return_envelope(
+                                cid, &inner,
+                            );
                             send_raw_tunnel_envelope(&nc, &rfp, raddr, &ret, Some(&fb)).await;
                         } else {
                             send_tunnel_frame(&nc, &u.fingerprint, u.endpoint, &u.wire, Some(&fb))
@@ -1866,10 +1866,9 @@ pub(crate) async fn run_node(
                                 Vec::with_capacity(VPN_PAYLOAD_MAGIC.len() + u.wire.len());
                             inner.extend_from_slice(VPN_PAYLOAD_MAGIC);
                             inner.extend_from_slice(&u.wire);
-                            let ret =
-                                vantablack::ghost::net::vpn::relay_hop::build_return_envelope(
-                                    cid, &inner,
-                                );
+                            let ret = vantablack::ghost::net::vpn::relay_hop::build_return_envelope(
+                                cid, &inner,
+                            );
                             send_raw_tunnel_envelope(&nc, &rfp, raddr, &ret, Some(&fb)).await;
                         } else {
                             send_tunnel_frame(&nc, &u.fingerprint, u.endpoint, &u.wire, Some(&fb))

@@ -672,7 +672,7 @@ impl ReciprocityExchange {
             .as_chunks::<RF_BLOCK_BITS>()
             .0
             .iter()
-            .map(|block| hamming_syndrome(block))
+            .map(hamming_syndrome)
             .collect()
     }
 
@@ -686,14 +686,11 @@ impl ReciprocityExchange {
         }
         let mut out = self.bob.clone();
         let mut base = 0usize;
-        for (index, block) in self.bob.chunks_exact(RF_BLOCK_BITS).enumerate() {
+        for (index, block) in self.bob.as_chunks::<RF_BLOCK_BITS>().0.iter().enumerate() {
             let alice_parity = syndrome[index];
             if alice_parity > 7 {
                 return Err(format!("block {index} has invalid syndrome {alice_parity}"));
             }
-            let block: &[u8; RF_BLOCK_BITS] = block
-                .try_into()
-                .map_err(|_| format!("block {index} is not {RF_BLOCK_BITS} bits"))?;
             let s = hamming_syndrome(block) ^ alice_parity;
             match s {
                 0 => {}
