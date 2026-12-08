@@ -99,7 +99,7 @@ impl UniversalTunnelChunker {
                 flags,
                 payload_len: 0,
             };
-            self.next_seq_num += 1;
+            self.next_seq_num = self.next_seq_num.wrapping_add(1);
             let mut frame = Vec::with_capacity(576);
             frame.extend_from_slice(&hdr.to_bytes());
             frame.resize(576, 0); // Constant privacy frame padding
@@ -120,7 +120,7 @@ impl UniversalTunnelChunker {
                 flags,
                 payload_len: chunk.len() as u16,
             };
-            self.next_seq_num += 1;
+            self.next_seq_num = self.next_seq_num.wrapping_add(1);
 
             let mut frame = Vec::with_capacity(576);
             frame.extend_from_slice(&hdr.to_bytes());

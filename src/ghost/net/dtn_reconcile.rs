@@ -154,11 +154,11 @@ impl DtnMerkleTree {
     }
 
     pub fn splice_incoming(&mut self, incoming: Vec<DtnBundle>) -> usize {
-        let mut added = 0;
+        let mut added = 0usize;
         for b in incoming {
             if let std::collections::btree_map::Entry::Vacant(e) = self.bundles.entry(b.bundle_id) {
                 e.insert(b);
-                added += 1;
+                added = added.saturating_add(1);
             }
         }
         added

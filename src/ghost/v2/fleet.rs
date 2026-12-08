@@ -998,6 +998,9 @@ pub fn render_qr_svg(text: &str) -> Result<String, String> {
     use std::fmt::Write;
     let matrix = encode_qr_matrix(text)?;
     let size = matrix.len();
+    if size < 7 {
+        return Err("QR matrix too small to carry finder patterns".into());
+    }
     let quiet = 4usize;
     let total = size.saturating_add(quiet.saturating_mul(2));
 
@@ -1062,8 +1065,8 @@ pub fn render_qr_svg(text: &str) -> Result<String, String> {
     let eyes = format!(
         "{}{}{}",
         finder_eye(0, 0),
-        finder_eye(size - 7, 0),
-        finder_eye(0, size - 7)
+        finder_eye(size.saturating_sub(7), 0),
+        finder_eye(0, size.saturating_sub(7))
     );
 
     let badge = if has_badge {

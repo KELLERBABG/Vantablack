@@ -865,25 +865,30 @@ pub fn build_udp_packet(
 }
 
 fn fix_ip_checksum(pkt: &mut [u8], ihl: usize) {
-    pkt[10] = 0;
-    pkt[11] = 0;
-    let sum = internet_checksum(&pkt[..ihl]);
-    pkt[10] = (sum >> 8) as u8;
-    pkt[11] = (sum & 0xFF) as u8;
+    let Some(field) = pkt.get_mut(10..12) else {
+        return;
+    };
+    field.copy_from_slice(&[0, 0]);
+    let Some(header) = pkt.get(..ihl) else {
+        return;
+    };
+    let sum = internet_checksum(header);
+    if let Some(field) = pkt.get_mut(10..12) {
+        field.copy_from_slice(&sum.to_be_bytes());
+    }
 }
 
 pub(crate) fn internet_checksum(buf: &[u8]) -> u16 {
     let mut sum = 0u32;
-    let mut i = 0;
-    while i + 1 < buf.len() {
-        sum += u16::from_be_bytes([buf[i], buf[i + 1]]) as u32;
-        i += 2;
+    let mut chunks = buf.chunks_exact(2);
+    for chunk in &mut chunks {
+        sum = sum.saturating_add(u16::from_be_bytes([chunk[0], chunk[1]]) as u32);
     }
-    if i < buf.len() {
-        sum += (buf[i] as u32) << 8;
+    if let [odd] = chunks.remainder() {
+        sum = sum.saturating_add((*odd as u32) << 8);
     }
     while sum >> 16 != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
+        sum = (sum & 0xFFFF).saturating_add(sum >> 16);
     }
     !(sum as u16)
 }

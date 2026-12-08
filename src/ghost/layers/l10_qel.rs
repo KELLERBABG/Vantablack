@@ -578,7 +578,11 @@ impl std::fmt::Debug for RfKey {
 const RF_MIN_SAMPLES: usize = 512;
 
 fn reciprocity_bits(samples: &[f64]) -> Vec<u8> {
-    samples.windows(2).map(|w| u8::from(w[1] >= w[0])).collect()
+    samples
+        .iter()
+        .zip(samples.iter().skip(1))
+        .map(|(earlier, later)| u8::from(later >= earlier))
+        .collect()
 }
 
 fn binary_entropy(p: f64) -> f64 {
@@ -602,7 +606,7 @@ fn bsc_information(ber: f64) -> f64 {
     (1.0 - binary_entropy(ber)).clamp(0.0, 1.0)
 }
 
-fn hamming_syndrome(block: &[u8]) -> u8 {
+fn hamming_syndrome(block: &[u8; RF_BLOCK_BITS]) -> u8 {
     let s1 = block[0] ^ block[2] ^ block[4] ^ block[6];
     let s2 = block[1] ^ block[2] ^ block[5] ^ block[6];
     let s3 = block[3] ^ block[4] ^ block[5] ^ block[6];
@@ -681,17 +685,26 @@ impl ReciprocityExchange {
             ));
         }
         let mut out = self.bob.clone();
-        for (index, alice_parity) in syndrome.iter().copied().enumerate() {
+        let mut base = 0usize;
+        for (index, block) in self.bob.chunks_exact(RF_BLOCK_BITS).enumerate() {
+            let alice_parity = syndrome[index];
             if alice_parity > 7 {
                 return Err(format!("block {index} has invalid syndrome {alice_parity}"));
             }
-            let block = &self.bob[index * RF_BLOCK_BITS..(index + 1) * RF_BLOCK_BITS];
+            let block: &[u8; RF_BLOCK_BITS] = block
+                .try_into()
+                .map_err(|_| format!("block {index} is not {RF_BLOCK_BITS} bits"))?;
             let s = hamming_syndrome(block) ^ alice_parity;
             match s {
                 0 => {}
-                1..=7 => out[index * RF_BLOCK_BITS + (s as usize - 1)] ^= 1,
+                1..=7 => {
+                    if let Some(slot) = out.get_mut(base.saturating_add(s as usize - 1)) {
+                        *slot ^= 1;
+                    }
+                }
                 _ => unreachable!("3-bit XOR cannot exceed 7"),
             }
+            base = base.saturating_add(RF_BLOCK_BITS);
         }
         Ok(out)
     }

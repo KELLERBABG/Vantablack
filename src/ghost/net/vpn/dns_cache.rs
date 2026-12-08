@@ -196,12 +196,12 @@ impl DnsCache {
 }
 
 fn read_u16(m: &[u8], off: usize) -> Option<u16> {
-    let b = m.get(off..off + 2)?;
+    let b = m.get(off..off.checked_add(2)?)?;
     Some(u16::from_be_bytes([b[0], b[1]]))
 }
 
 fn read_u32(m: &[u8], off: usize) -> Option<u32> {
-    let b = m.get(off..off + 4)?;
+    let b = m.get(off..off.checked_add(4)?)?;
     Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }
 
@@ -216,12 +216,13 @@ fn parse_name(m: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
     loop {
         let b = *m.get(off)?;
         if b == 0 {
-            return Some((name, after.unwrap_or(off + 1)));
+            return Some((name, after.unwrap_or(off.checked_add(1)?)));
         }
         if b & 0xC0 == 0xC0 {
-            let target = (((b & 0x3F) as usize) << 8) | (*m.get(off + 1)? as usize);
+            let low = *m.get(off.checked_add(1)?)?;
+            let target = (((b & 0x3F) as usize) << 8) | (low as usize);
             if after.is_none() {
-                after = Some(off + 2);
+                after = Some(off.checked_add(2)?);
             }
             // Compression pointers only point backwards in a well-formed name;
             // anything else is a loop or a hostile message.
@@ -242,13 +243,15 @@ fn parse_name(m: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
         if len == 0 || len > 63 {
             return None;
         }
-        let label = m.get(off + 1..off + 1 + len)?;
-        if name.len() + len + 1 > 255 {
+        let start = off.checked_add(1)?;
+        let end = start.checked_add(len)?;
+        let label = m.get(start..end)?;
+        if name.len().saturating_add(len).saturating_add(1) > 255 {
             return None;
         }
         name.extend(label.iter().map(|c| c.to_ascii_lowercase()));
         name.push(b'.');
-        off += 1 + len;
+        off = end;
     }
 }
 
@@ -261,14 +264,14 @@ fn parse_question(m: &[u8]) -> Option<(Key, usize)> {
     }
     let (name, off) = parse_name(m, 12)?;
     let qtype = read_u16(m, off)?;
-    let qclass = read_u16(m, off + 2)?;
+    let qclass = read_u16(m, off.checked_add(2)?)?;
     Some((
         Key {
             name,
             qtype,
             qclass,
         },
-        off + 4,
+        off.checked_add(4)?,
     ))
 }
 
@@ -297,9 +300,9 @@ fn parse_response(m: &[u8]) -> Option<(Key, u32, Vec<(usize, u32)>)> {
     for i in 0..total {
         let (_, next) = parse_name(m, off)?;
         let rtype = read_u16(m, next)?;
-        let ttl_off = next + 4;
+        let ttl_off = next.checked_add(4)?;
         let ttl = read_u32(m, ttl_off)?;
-        let rdlen = read_u16(m, next + 8)? as usize;
+        let rdlen = read_u16(m, next.checked_add(8)?)? as usize;
         let end = next.checked_add(10)?.checked_add(rdlen)?;
         if end > m.len() {
             return None; // truncated record

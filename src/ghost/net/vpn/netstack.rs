@@ -698,7 +698,7 @@ fn clamp_mss(pkt: &mut [u8], ihl: usize) -> bool {
     if pkt.len() < tcp_min || pkt.get(9).copied() != Some(6) {
         return false;
     }
-    let doff_byte = match pkt.get(ihl + 12) {
+    let doff_byte = match ihl.checked_add(12).and_then(|at| pkt.get(at)) {
         Some(b) => *b,
         None => return false,
     };
@@ -824,7 +824,7 @@ pub fn nat_egress(pkt: &[u8], reverse: &HashMap<u16, Tuple>) -> Option<Vec<u8>> 
 }
 
 fn fix_checksums(pkt: &mut [u8], ihl: usize, is_tcp: bool) {
-    if pkt.len() < 12 || pkt.len() < ihl {
+    if ihl < 20 || pkt.len() < ihl {
         return;
     }
     pkt[10] = 0;
@@ -860,16 +860,15 @@ fn fix_checksums(pkt: &mut [u8], ihl: usize, is_tcp: bool) {
 
 fn internet_checksum(buf: &[u8]) -> u16 {
     let mut sum = 0u32;
-    let mut i = 0;
-    while i + 1 < buf.len() {
-        sum += u16::from_be_bytes([buf[i], buf[i + 1]]) as u32;
-        i += 2;
+    let mut chunks = buf.chunks_exact(2);
+    for chunk in &mut chunks {
+        sum = sum.saturating_add(u16::from_be_bytes([chunk[0], chunk[1]]) as u32);
     }
-    if i < buf.len() {
-        sum += (buf[i] as u32) << 8;
+    if let [odd] = chunks.remainder() {
+        sum = sum.saturating_add((*odd as u32) << 8);
     }
     while sum >> 16 != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
+        sum = (sum & 0xFFFF).saturating_add(sum >> 16);
     }
     !(sum as u16)
 }

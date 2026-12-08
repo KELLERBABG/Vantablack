@@ -815,7 +815,10 @@ pub fn verify_fingerprint(buf: &[u8]) -> Result<(), StunError> {
     }
     let covered_len = (off - HEADER_LEN + FINGERPRINT_SIZE) as u16;
     let mut covered = buf[..off].to_vec();
-    covered[2..4].copy_from_slice(&covered_len.to_be_bytes());
+    match covered.get_mut(2..4) {
+        Some(field) => field.copy_from_slice(&covered_len.to_be_bytes()),
+        None => return Err(StunError::BadFingerprint),
+    }
     let expected = crc32_ieee(&covered) ^ FINGERPRINT_XOR;
     let actual = u32::from_be_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
     if expected == actual {

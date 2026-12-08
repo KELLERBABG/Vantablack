@@ -76,7 +76,7 @@ impl PowChallenge {
         let mut zeros = 0u8;
         for byte in hash {
             let lz = byte.leading_zeros() as u8;
-            zeros += lz;
+            zeros = zeros.saturating_add(lz);
             if lz < 8 {
                 break;
             }

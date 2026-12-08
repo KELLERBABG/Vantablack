@@ -257,12 +257,14 @@ pub fn parse_question(msg: &[u8]) -> Option<Question> {
         return None;
     }
     let (name, mut off) = decode_name(msg, 12)?;
-    if off + 4 > msg.len() {
+    let question_end = off.checked_add(4)?;
+    if question_end > msg.len() {
         return None;
     }
-    let qtype = u16::from_be_bytes([msg[off], msg[off + 1]]);
-    let qclass = u16::from_be_bytes([msg[off + 2], msg[off + 3]]);
-    off += 4;
+    let question = msg.get(off..question_end)?;
+    let qtype = u16::from_be_bytes([question[0], question[1]]);
+    let qclass = u16::from_be_bytes([question[2], question[3]]);
+    off = question_end;
 
     let mut end = off;
     if end < msg.len() && msg[end] == 0 {

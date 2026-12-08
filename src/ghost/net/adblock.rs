@@ -552,13 +552,12 @@ fn udp_checksum(src_ip: [u8; 4], dst_ip: [u8; 4], udp_segment: &[u8]) -> u16 {
     sum = sum.saturating_add(17u32); // UDP proto
     sum = sum.saturating_add(udp_segment.len() as u32);
 
-    let mut i = 0;
-    while i + 1 < udp_segment.len() {
-        sum = sum.saturating_add(u16::from_be_bytes([udp_segment[i], udp_segment[i + 1]]) as u32);
-        i += 2;
+    let mut chunks = udp_segment.chunks_exact(2);
+    for chunk in &mut chunks {
+        sum = sum.saturating_add(u16::from_be_bytes([chunk[0], chunk[1]]) as u32);
     }
-    if i < udp_segment.len() {
-        sum = sum.saturating_add((udp_segment[i] as u32) << 8);
+    if let [odd] = chunks.remainder() {
+        sum = sum.saturating_add((*odd as u32) << 8);
     }
     while sum >> 16 != 0 {
         sum = (sum & 0xFFFF).saturating_add(sum >> 16);
@@ -623,13 +622,13 @@ fn read_dns_name(msg: &[u8], offset: usize) -> Option<(String, usize)> {
     loop {
         let len = *msg.get(pos)?;
         if (len & 0xC0) == 0xC0 {
-            let b2 = *msg.get(pos + 1)?;
+            let b2 = *msg.get(pos.checked_add(1)?)?;
             let ptr = (((len & 0x3F) as usize) << 8) | (b2 as usize);
             if !jumped {
-                end_pos = pos + 2;
+                end_pos = pos.checked_add(2)?;
                 jumped = true;
             }
-            jumps += 1;
+            jumps = jumps.saturating_add(1);
             if jumps > 16 || ptr >= msg.len() {
                 return None;
             }
@@ -638,12 +637,12 @@ fn read_dns_name(msg: &[u8], offset: usize) -> Option<(String, usize)> {
             return None;
         } else if len == 0 {
             if !jumped {
-                end_pos = pos + 1;
+                end_pos = pos.checked_add(1)?;
             }
             break;
         } else {
             let l = len as usize;
-            let start = pos + 1;
+            let start = pos.checked_add(1)?;
             let end = start.checked_add(l)?;
             let label = std::str::from_utf8(msg.get(start..end)?).ok()?;
             labels.push(label.to_string());
@@ -724,30 +723,41 @@ pub fn extract_tls_sni(payload: &[u8]) -> Option<String> {
     let sid_len = *payload.get(pos)? as usize;
     pos = pos.checked_add(1 + sid_len)?;
 
-    let cs_len = u16::from_be_bytes([*payload.get(pos)?, *payload.get(pos + 1)?]) as usize;
-    pos = pos.checked_add(2 + cs_len)?;
+    let cs_len =
+        u16::from_be_bytes([*payload.get(pos)?, *payload.get(pos.checked_add(1)?)?]) as usize;
+    pos = pos.checked_add(2)?.checked_add(cs_len)?;
 
     let comp_len = *payload.get(pos)? as usize;
     pos = pos.checked_add(1 + comp_len)?;
 
-    let ext_total = u16::from_be_bytes([*payload.get(pos)?, *payload.get(pos + 1)?]) as usize;
+    let ext_total =
+        u16::from_be_bytes([*payload.get(pos)?, *payload.get(pos.checked_add(1)?)?]) as usize;
     pos = pos.checked_add(2)?;
     let ext_end = pos.checked_add(ext_total)?.min(payload.len());
 
-    while pos + 4 <= ext_end {
-        let ext_type = u16::from_be_bytes([payload[pos], payload[pos + 1]]);
-        let ext_len = u16::from_be_bytes([payload[pos + 2], payload[pos + 3]]) as usize;
-        pos += 4;
-        let next_ext = pos.checked_add(ext_len)?;
+    while pos.checked_add(4).is_some_and(|end| end <= ext_end) {
+        let Some(hdr) = payload.get(pos..pos.saturating_add(4)) else {
+            break;
+        };
+        let head: [u8; 4] = hdr.try_into().ok()?;
+        let ext_type = u16::from_be_bytes([head[0], head[1]]);
+        let ext_len = u16::from_be_bytes([head[2], head[3]]) as usize;
+        let body_start = pos.saturating_add(4);
+        let next_ext = body_start.checked_add(ext_len)?;
         if next_ext > ext_end {
             break;
         }
-        if ext_type == 0x0000 && ext_len >= 5 {
-            let name_type = payload[pos + 2];
-            let name_len = u16::from_be_bytes([payload[pos + 3], payload[pos + 4]]) as usize;
-            if name_type == 0x00 && pos + 5 + name_len <= next_ext {
-                let sni = std::str::from_utf8(&payload[pos + 5..pos + 5 + name_len]).ok()?;
-                return Some(sni.to_string());
+        if ext_type == 0x0000 {
+            if let Some(body) = payload.get(body_start..next_ext) {
+                if let Some(head) = body.get(2..5).and_then(|h| <[u8; 3]>::try_from(h).ok()) {
+                    let name_type = head[0];
+                    let name_len = u16::from_be_bytes([head[1], head[2]]) as usize;
+                    if name_type == 0x00 {
+                        if let Some(sni) = body.get(5..5usize.saturating_add(name_len)) {
+                            return std::str::from_utf8(sni).ok().map(str::to_string);
+                        }
+                    }
+                }
             }
         }
         pos = next_ext;

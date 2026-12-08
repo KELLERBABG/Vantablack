@@ -335,6 +335,14 @@ pub struct Bundle {
     pub cell: [u8; 4],
 }
 
+/// Bundle ids are hex-encoded SHA-256 digests and nothing else, because the
+/// id is also a file name: a directory entry must never be able to smuggle a
+/// separator, `..` or a drive prefix into [`MuleStore::get`] or
+/// [`MuleStore::sync_from`].
+fn is_bundle_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[derive(Debug, Clone)]
 pub struct MuleStore {
     dir: PathBuf,
@@ -394,6 +402,9 @@ impl MuleStore {
             let Some(id) = name.strip_suffix(".cell") else {
                 continue;
             };
+            if !is_bundle_id(id) {
+                continue;
+            }
             let Ok(meta) = entry.metadata() else { continue };
             let mut cell = [0u8; 4];
             if let Ok(bytes) = std::fs::read(entry.path()) {
@@ -418,7 +429,7 @@ impl MuleStore {
     }
 
     pub fn get(&self, id: &str) -> Option<Vec<u8>> {
-        if !id.chars().all(|c| c.is_ascii_hexdigit()) || id.len() != 64 {
+        if !is_bundle_id(id) {
             return None;
         }
         std::fs::read(self.dir.join(format!("{id}.cell"))).ok()

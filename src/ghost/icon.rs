@@ -81,12 +81,18 @@ fn decode_dib(data: &[u8], offset: usize) -> Option<IconRgba> {
             let x4 = x.checked_mul(4)?;
             let s = src_row.checked_add(x4)?;
             let d = dst_row.checked_add(x4)?;
-            if s.checked_add(3)? < pixels.len() && d.checked_add(3)? < rgba.len() {
-                rgba[d] = pixels[s + 2]; // B -> R
-                rgba[d + 1] = pixels[s + 1]; // G
-                rgba[d + 2] = pixels[s]; // R -> B
-                rgba[d + 3] = pixels[s + 3]; // A
-            }
+            // Slicing through `get`/`get_mut` keeps every access in bounds by
+            // construction, so a short DIB cannot index past its pixels.
+            let (Some(src), Some(dst)) = (
+                pixels.get(s..s.saturating_add(4)),
+                rgba.get_mut(d..d.saturating_add(4)),
+            ) else {
+                continue;
+            };
+            dst[0] = src[2]; // B -> R
+            dst[1] = src[1]; // G
+            dst[2] = src[0]; // R -> B
+            dst[3] = src[3]; // A
         }
     }
     Some(IconRgba {

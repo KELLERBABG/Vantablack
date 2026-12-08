@@ -233,7 +233,7 @@ impl RevocationList {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            if now - entry.timestamp < REVOCATION_EXPIRY_SECS {
+            if now.saturating_sub(entry.timestamp) < REVOCATION_EXPIRY_SECS {
                 return true;
             }
         }
@@ -247,7 +247,7 @@ impl RevocationList {
             .unwrap_or_default()
             .as_secs();
         let before = entries.len();
-        entries.retain(|_, e| now - e.timestamp < REVOCATION_EXPIRY_SECS);
+        entries.retain(|_, e| now.saturating_sub(e.timestamp) < REVOCATION_EXPIRY_SECS);
         before - entries.len()
     }
 

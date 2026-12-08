@@ -241,10 +241,10 @@ pub fn encode_ramp(payload: &[u8], params: &RampParams) -> Result<Vec<Vec<u8>>, 
     let r = params.data as usize;
     let c = params.masks as usize;
     let m = params.shards as usize;
-    let k = r + c;
-    if m == 0 || k == 0 {
+    if r == 0 || m == 0 || c.checked_add(r).is_none() {
         return Err("ramp parameters describe no code".into());
     }
+    let k = r + c;
     let mut framed = Vec::with_capacity(4 + payload.len() + r);
     framed.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     framed.extend_from_slice(payload);

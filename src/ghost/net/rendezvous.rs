@@ -38,12 +38,12 @@ pub fn xor_distance(a: &NodeId, b: &NodeId) -> NodeId {
 }
 
 pub fn leading_zeros(dist: &NodeId) -> usize {
-    let mut zeros = 0;
+    let mut zeros = 0usize;
     for &byte in dist {
         if byte == 0 {
-            zeros += 8;
+            zeros = zeros.saturating_add(8);
         } else {
-            zeros += byte.leading_zeros() as usize;
+            zeros = zeros.saturating_add(byte.leading_zeros() as usize);
             break;
         }
     }

@@ -247,7 +247,7 @@ pub fn decode_datagram_capsule(buf: &[u8]) -> Option<&[u8]> {
         return None;
     }
     let (len, m) = decode_varint(buf.get(n..)?)?;
-    let start = n + m;
+    let start = n.checked_add(m)?;
     let end = start.checked_add(len as usize)?;
     buf.get(start..end)
 }

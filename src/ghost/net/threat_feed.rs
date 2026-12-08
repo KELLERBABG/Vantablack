@@ -465,21 +465,22 @@ pub fn classify_host_port(target: &str, now: u64) -> Option<Verdict> {
 }
 
 fn parse_secs(value: Option<&str>, index: usize) -> Result<u64, FeedError> {
+    let line = index.saturating_add(1);
     value
-        .ok_or_else(|| FeedError::Parse(format!("line {}: no timestamp", index + 1)))?
+        .ok_or_else(|| FeedError::Parse(format!("line {line}: no timestamp")))?
         .parse()
-        .map_err(|_| FeedError::Parse(format!("line {}: timestamp is not a number", index + 1)))
+        .map_err(|_| FeedError::Parse(format!("line {line}: timestamp is not a number")))
 }
 
 fn parse_kind(value: Option<&str>, index: usize) -> Result<ThreatKind, FeedError> {
+    let line = index.saturating_add(1);
     match value.unwrap_or_default() {
         "phishing" => Ok(ThreatKind::Phishing),
         "malware" => Ok(ThreatKind::Malware),
         "c2" | "command-and-control" => Ok(ThreatKind::CommandAndControl),
         "hijacked" | "hijacked-netblock" => Ok(ThreatKind::HijackedNetblock),
         other => Err(FeedError::Parse(format!(
-            "line {}: unknown kind `{other}`",
-            index + 1
+            "line {line}: unknown kind `{other}`"
         ))),
     }
 }
@@ -494,26 +495,23 @@ fn kind_token(kind: ThreatKind) -> &'static str {
 }
 
 fn parse_cidr(net: &str, index: usize) -> Result<(IpAddr, u8), FeedError> {
-    let (addr, prefix) = net.split_once('/').ok_or_else(|| {
-        FeedError::Parse(format!(
-            "line {}: `{net}` is not `address/prefix`",
-            index + 1
-        ))
-    })?;
+    let line = index.saturating_add(1);
+    let (addr, prefix) = net
+        .split_once('/')
+        .ok_or_else(|| FeedError::Parse(format!("line {line}: `{net}` is not `address/prefix`")))?;
     let addr: IpAddr = addr
         .parse()
-        .map_err(|_| FeedError::Parse(format!("line {}: `{addr}` is not an address", index + 1)))?;
+        .map_err(|_| FeedError::Parse(format!("line {line}: `{addr}` is not an address")))?;
     let prefix: u8 = prefix
         .parse()
-        .map_err(|_| FeedError::Parse(format!("line {}: `{prefix}` is not a prefix", index + 1)))?;
+        .map_err(|_| FeedError::Parse(format!("line {line}: `{prefix}` is not a prefix")))?;
     let max = match addr {
         IpAddr::V4(_) => 32,
         IpAddr::V6(_) => 128,
     };
     if prefix > max {
         return Err(FeedError::Parse(format!(
-            "line {}: prefix /{prefix} is too long",
-            index + 1
+            "line {line}: prefix /{prefix} is too long"
         )));
     }
     Ok((addr, prefix))

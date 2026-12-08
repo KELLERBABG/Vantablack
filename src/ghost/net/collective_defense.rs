@@ -85,17 +85,17 @@ impl CollectiveDefenseAggregator {
                 return false;
             }
 
-            let avg_loss: u32 = list
-                .iter()
-                .map(|r| r.discretized_loss_pct as u32)
-                .sum::<u32>()
-                / (list.len() as u32);
+            // `floor(sum / n) >= 25` and `sum >= 25 * n` agree exactly, so the
+            // average is tested without a division that a zero-length window
+            // could turn into a panic.
+            let total_loss: u32 = list.iter().map(|r| r.discretized_loss_pct as u32).sum();
+            let avg_loss_reached = total_loss >= 25u32.saturating_mul(list.len() as u32);
             let total_drops: u32 = list
                 .iter()
                 .map(|r| r.bucketed_peer_drops as u32)
                 .sum::<u32>();
 
-            if avg_loss >= 25 || total_drops >= 15 {
+            if avg_loss_reached || total_drops >= 15 {
                 self.flagged_regions.insert(region_bucket, epoch_slot);
                 return true;
             }
@@ -105,7 +105,7 @@ impl CollectiveDefenseAggregator {
 
     pub fn is_region_under_attack(&self, region_bucket: u32, current_epoch: u64) -> bool {
         if let Some(&flagged_epoch) = self.flagged_regions.get(&region_bucket) {
-            current_epoch <= flagged_epoch + 2
+            current_epoch <= flagged_epoch.saturating_add(2)
         } else {
             false
         }

@@ -58,6 +58,11 @@ impl LocklessDispatcher {
             return false;
         }
 
+        if self.num_workers == 0 {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+
         let session_hash = parse_session_hash(buf);
         let worker_id = (session_hash[0] as usize
             ^ session_hash[1] as usize

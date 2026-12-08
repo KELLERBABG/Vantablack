@@ -984,7 +984,8 @@ pub fn relay_population() -> (usize, Vec<usize>) {
         .collect();
     let mut groups: HashMap<String, usize> = HashMap::new();
     for peer in &peers {
-        *groups.entry(peer.domain.clone()).or_default() += 1;
+        let slot = groups.entry(peer.domain.clone()).or_default();
+        *slot = slot.saturating_add(1);
     }
     (peers.len(), groups.into_values().collect())
 }
