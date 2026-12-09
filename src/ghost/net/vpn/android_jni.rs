@@ -1386,6 +1386,39 @@ fn handle_pex_payload(core: &AndroidCore, sock: &UdpSocket, payload: &[u8]) {
     }
 }
 
+fn seal_hub_tunnel_frame(
+    core: &AndroidCore,
+    session_key: [u8; 32],
+    session_hash: [u8; 4],
+    wire: &[u8],
+) -> Vec<u8> {
+    let (epoch, ctr, seal_key) = {
+        let mut rg = core.ratchet.lock();
+        if let Some(r) = rg.as_mut() {
+            let (c, k) = r.advance_seal(NonceDirection::InitiatorToResponder);
+            (r.epoch(), c, k)
+        } else {
+            (
+                0,
+                core.tx_seq.fetch_add(1, Ordering::Relaxed) as u64,
+                session_key,
+            )
+        }
+    };
+    let frame = tunnel_frame(
+        &seal_key,
+        session_hash,
+        epoch,
+        ctr,
+        NonceDirection::InitiatorToResponder,
+        wire,
+    );
+    core.tx_ctr.fetch_add(1, Ordering::Relaxed);
+    core.tx_bytes
+        .fetch_add(frame.len() as u64, Ordering::Relaxed);
+    frame
+}
+
 pub fn pump_once(core: &mut AndroidCore, buf: &mut [u8]) {
     let Some(tun) = core.tun.as_mut() else {
         std::thread::sleep(Duration::from_millis(50));
@@ -1581,30 +1614,7 @@ pub fn pump_once(core: &mut AndroidCore, buf: &mut [u8]) {
             }
         }
 
-        let (epoch, ctr, seal_key) = {
-            let mut rg = core.ratchet.lock();
-            if let Some(r) = rg.as_mut() {
-                let (c, k) = r.advance_seal(NonceDirection::InitiatorToResponder);
-                (r.epoch(), c, k)
-            } else {
-                (
-                    0,
-                    core.tx_seq.fetch_add(1, Ordering::Relaxed) as u64,
-                    session_key,
-                )
-            }
-        };
-        let frame = tunnel_frame(
-            &seal_key,
-            session_hash,
-            epoch,
-            ctr,
-            NonceDirection::InitiatorToResponder,
-            &wire,
-        );
-        core.tx_ctr.fetch_add(1, Ordering::Relaxed);
-        core.tx_bytes
-            .fetch_add(frame.len() as u64, Ordering::Relaxed);
+        let frame = seal_hub_tunnel_frame(core, session_key, session_hash, &wire);
         if let Err(e) = sock.send_to(&frame, hub).or_else(|_| sock.send(&frame)) {
             // A WLAN ⇄ 5G switch or a restarted exit hub invalidates the
             // socket's local route. Waiting for the 30 s silence watchdog
@@ -2757,8 +2767,12 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_pump(
     if due {
         let now = std::time::Instant::now();
         if let Some(wire) = core.state.pmtu_probe_wire(now, Duration::from_millis(900)) {
-            if let (Some(sock), Some(hub)) = (core.sock.as_ref(), core.hub_addr) {
-                let _ = sock.send_to(&wire, hub);
+            if let (Some(sock), Some(hub), Some(session_key)) =
+                (core.sock.as_ref(), core.hub_addr, *core.session_key.lock())
+            {
+                let session_hash = *core.session_hash.lock();
+                let frame = seal_hub_tunnel_frame(core, session_key, session_hash, &wire);
+                let _ = sock.send_to(&frame, hub).or_else(|_| sock.send(&frame));
             }
         }
     }
@@ -2784,6 +2798,8 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_drain(
     for _ in 0..2 {
         if drain_batch(core, 8) > 0 {
             received = true;
+        } else {
+            break;
         }
     }
     received as jboolean
@@ -3018,8 +3034,14 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_stageSocket(
     *core.pending_sock.lock() = Some(Arc::clone(&candidate));
 
     let now = std::time::Instant::now();
-    if let (Some(hub), Some(wire)) = (core.hub_addr, core.state.pmtu_validation_probe(now)) {
-        if let Err(e) = candidate.send_to(&wire, hub) {
+    if let (Some(hub), Some(session_key), Some(wire)) = (
+        core.hub_addr,
+        *core.session_key.lock(),
+        core.state.pmtu_validation_probe(now),
+    ) {
+        let session_hash = *core.session_hash.lock();
+        let frame = seal_hub_tunnel_frame(core, session_key, session_hash, &wire);
+        if let Err(e) = candidate.send_to(&frame, hub) {
             alog!("handover: candidate probe failed to send: {}", e);
         }
     }
