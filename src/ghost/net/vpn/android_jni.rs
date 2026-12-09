@@ -114,7 +114,7 @@ fn ensure_epoll(
 /// away from corrupting the receive path.
 mod batch {
     use std::ffi::c_void;
-    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
     use std::os::unix::io::AsRawFd;
 
     pub const BUF_LEN: usize = 2048;
@@ -182,18 +182,36 @@ mod batch {
             if len == 0 || len > BUF_LEN {
                 continue;
             }
-            if names[i].ss_family as i32 != libc::AF_INET {
-                continue; // the tunnel is IPv4-only (C3)
+            let family = names[i].ss_family as i32;
+            if family == libc::AF_INET {
+                let sin = unsafe {
+                    &*(&names[i] as *const libc::sockaddr_storage as *const libc::sockaddr_in)
+                };
+                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                out.push((
+                    i,
+                    len,
+                    SocketAddr::V4(SocketAddrV4::new(ip, u16::from_be(sin.sin_port))),
+                ));
+            } else if family == libc::AF_INET6 {
+                // Android DatagramChannel.open() is a dual-stack AF_INET6 socket,
+                // so IPv4 peers arrive as IPv4-mapped ::ffff:a.b.c.d addresses
+                // which `canonicalize_addr` in `handle_downlink` normalizes to V4.
+                let sin6 = unsafe {
+                    &*(&names[i] as *const libc::sockaddr_storage as *const libc::sockaddr_in6)
+                };
+                let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                out.push((
+                    i,
+                    len,
+                    SocketAddr::V6(SocketAddrV6::new(
+                        ip,
+                        u16::from_be(sin6.sin6_port),
+                        sin6.sin6_flowinfo,
+                        sin6.sin6_scope_id,
+                    )),
+                ));
             }
-            let sin = unsafe {
-                &*(&names[i] as *const libc::sockaddr_storage as *const libc::sockaddr_in)
-            };
-            let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-            out.push((
-                i,
-                len,
-                SocketAddr::V4(SocketAddrV4::new(ip, u16::from_be(sin.sin_port))),
-            ));
         }
         out
     }
@@ -210,23 +228,41 @@ mod batch {
                 iov_len: f.len(),
             })
             .collect();
-        let mut names: Vec<libc::sockaddr_in> = frames
+        let mut names: Vec<(libc::sockaddr_storage, libc::socklen_t)> = frames
             .iter()
             .map(|(_, a)| {
-                let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-                if let SocketAddr::V4(v4) = a {
-                    sin.sin_family = libc::AF_INET as u16;
-                    sin.sin_port = v4.port().to_be();
-                    sin.sin_addr.s_addr = u32::from(*v4.ip()).to_be();
-                }
-                sin
+                let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+                let slen = match a {
+                    SocketAddr::V4(v4) => {
+                        let sin = unsafe {
+                            &mut *(&mut ss as *mut libc::sockaddr_storage as *mut libc::sockaddr_in)
+                        };
+                        sin.sin_family = libc::AF_INET as u16;
+                        sin.sin_port = v4.port().to_be();
+                        sin.sin_addr.s_addr = u32::from(*v4.ip()).to_be();
+                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
+                    }
+                    SocketAddr::V6(v6) => {
+                        let sin6 = unsafe {
+                            &mut *(&mut ss as *mut libc::sockaddr_storage
+                                as *mut libc::sockaddr_in6)
+                        };
+                        sin6.sin6_family = libc::AF_INET6 as u16;
+                        sin6.sin6_port = v6.port().to_be();
+                        sin6.sin6_flowinfo = v6.flowinfo();
+                        sin6.sin6_addr.s6_addr = v6.ip().octets();
+                        sin6.sin6_scope_id = v6.scope_id();
+                        std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
+                    }
+                };
+                (ss, slen)
             })
             .collect();
         let mut hdrs: Vec<libc::mmsghdr> = (0..frames.len())
             .map(|i| unsafe {
                 let mut h: libc::mmsghdr = std::mem::zeroed();
-                h.msg_hdr.msg_name = &mut names[i] as *mut libc::sockaddr_in as *mut c_void;
-                h.msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+                h.msg_hdr.msg_name = &mut names[i].0 as *mut libc::sockaddr_storage as *mut c_void;
+                h.msg_hdr.msg_namelen = names[i].1;
                 h.msg_hdr.msg_iov = &mut iovs[i];
                 h.msg_hdr.msg_iovlen = 1;
                 h
