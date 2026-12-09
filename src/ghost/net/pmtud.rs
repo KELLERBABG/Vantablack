@@ -60,10 +60,15 @@ impl Default for PmtuSearch {
     }
 }
 
+#[cfg(feature = "vpn")]
+const DEFAULT_CEILING: u16 = crate::ghost::net::vpn::TUN_MTU;
+#[cfg(not(feature = "vpn"))]
+const DEFAULT_CEILING: u16 = 1280;
+
 impl PmtuSearch {
     /// Ladder capped at the shipped TUN MTU.
     pub fn new() -> Self {
-        Self::with_ceiling(crate::ghost::net::vpn::TUN_MTU)
+        Self::with_ceiling(DEFAULT_CEILING)
     }
 
     pub fn with_ceiling(ceiling: u16) -> Self {
@@ -313,7 +318,7 @@ mod tests {
 
     #[test]
     fn a_probe_is_the_requested_length_and_carries_a_valid_ip_checksum() {
-        for size in [PMTU_FLOOR, 1240, crate::ghost::net::vpn::TUN_MTU] {
+        for size in [PMTU_FLOOR, 1240, DEFAULT_CEILING] {
             let pkt = build_icmp_echo_probe(size, 7, 9).expect("probe builds");
             assert_eq!(pkt.len(), size as usize);
             assert_eq!(u16::from_be_bytes([pkt[2], pkt[3]]), size);
