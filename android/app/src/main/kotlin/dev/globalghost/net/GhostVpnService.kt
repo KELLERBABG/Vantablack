@@ -38,6 +38,7 @@ class GhostVpnService : VpnService() {
     private var searchDomain: String? = null
     private var activeNetwork: Network? = null
     @Volatile private var fullTunnelActive = false
+    @Volatile private var tunMtu = 1280
     private val tunnelLock = Any()
 
     private val cm by lazy { getSystemService(ConnectivityManager::class.java) }
@@ -132,7 +133,7 @@ class GhostVpnService : VpnService() {
                 // Must match Rust `vpn::TUN_MTU` (`AndroidTun::mtu()`); the
                 // mesh never fragments a tunnel datagram, so the inner MTU is
                 // the only place a larger segment size can come from.
-                .setMtu(1280)
+                .setMtu(tunMtu)
                 .setBlocking(true)
 
             if (fullTunnel) {
@@ -336,6 +337,19 @@ class GhostVpnService : VpnService() {
                                 }
                             }
                         }
+                        // A6: the probe ladder proved the path clamps below 1280;
+                        // the only way to shrink the inner MTU is a TUN rebuild.
+                        val pathMtu = try { GhostCore.pmtuMtu(ptr) } catch (_: Throwable) { tunMtu }
+                        if (fullTunnelActive && pathMtu in 1200..1279 && pathMtu != tunMtu) {
+                            tunMtu = pathMtu
+                            val shrunk = buildTun(fullTunnel = true)
+                            if (shrunk != null) {
+                                val oldTun = tun
+                                tun = shrunk
+                                try { GhostCore.updateTun(ptr, shrunk.fd) } catch (_: Throwable) {}
+                                try { oldTun?.close() } catch (_: Throwable) {}
+                            }
+                        }
                         val known = GhostCore.getKnownPeers(ptr)
                             .split(",")
                             .map { it.trim() }
@@ -378,17 +392,68 @@ class GhostVpnService : VpnService() {
                 channel?.socket()?.let { sock ->
                     protect(sock)
                 }
+                if (!newIsWifi) {
+                    try { GhostCore.setLanIp(ptr, "") } catch (_: Throwable) {}
+                }
                 if (wasConnected && ptr != 0L) {
-                    try { GhostCore.recordHandover(ptr) } catch (_: Throwable) {}
-                    if (!newIsWifi) {
-                        try { GhostCore.setLanIp(ptr, "") } catch (_: Throwable) {}
-                    }
+                    makeBeforeBreak(network)
                 }
             }
         }
 
         override fun onLost(network: Network) {
             if (activeNetwork == network) activeNetwork = null
+        }
+    }
+
+    /**
+     * Make-before-break handover: open and protect a candidate socket, stage it
+     * in the core, and only close the current socket once the candidate has
+     * carried a frame. A candidate that never answers is rolled back, so a
+     * failed Wi-Fi → 5G switch cannot take the working path down with it.
+     */
+    private fun makeBeforeBreak(network: Network) {
+        val p = ptr
+        if (p == 0L || !running) return
+        val old = channel
+        var next: DatagramChannel? = null
+        try {
+            next = DatagramChannel.open()
+            next.configureBlocking(true)
+            next.socket().broadcast = true
+            next.socket().reuseAddress = true
+            try {
+                next.socket().receiveBufferSize = 4 * 1024 * 1024
+                next.socket().sendBufferSize = 4 * 1024 * 1024
+            } catch (_: Throwable) {}
+            // Port 0: the hub learns the new source from the validation probe.
+            next.socket().bind(InetSocketAddress("0.0.0.0", 0))
+            protect(next.socket())
+            val candidateFd = ParcelFileDescriptor.fromDatagramSocket(next.socket()).detachFd()
+            protect(candidateFd)
+            if (!GhostCore.stageSocket(p, candidateFd)) {
+                try { next.close() } catch (_: Throwable) {}
+                return
+            }
+            val candidate = next
+            Thread {
+                val deadline = System.currentTimeMillis() + 2500
+                var ok = false
+                while (System.currentTimeMillis() < deadline && running) {
+                    if (GhostCore.handoverValidated(p)) { ok = true; break }
+                    try { Thread.sleep(50) } catch (_: Throwable) { break }
+                }
+                if (ok && GhostCore.commitHandover(p)) {
+                    try { old?.close() } catch (_: Throwable) {}
+                    channel = candidate
+                    try { GhostCore.recordHandover(p) } catch (_: Throwable) {}
+                } else {
+                    try { GhostCore.rollbackHandover(p) } catch (_: Throwable) {}
+                    try { candidate.close() } catch (_: Throwable) {}
+                }
+            }.apply { name = "ggn-handover"; start() }
+        } catch (_: Throwable) {
+            try { next?.close() } catch (_: Throwable) {}
         }
     }
 

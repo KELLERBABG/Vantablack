@@ -96,6 +96,28 @@ object GhostCore {
     /** Record a network handover event in native telemetry. */
     external fun recordHandover(ptr: Long)
 
+    /**
+     * A6 — confirmed inner MTU (1200..1280). Below 1280 the caller must rebuild
+     * the TUN with this size so the path cannot blackhole full-size packets.
+     */
+    external fun pmtuMtu(ptr: Long): Int
+
+    /**
+     * Make-before-break: hand a protected candidate socket to the core while the
+     * live socket keeps carrying traffic. Ownership of `sockFd` moves to Rust.
+     * Returns false when a candidate is already staged.
+     */
+    external fun stageSocket(ptr: Long, sockFd: Int): Boolean
+
+    /** True once the candidate delivered a frame; the caller may then commit. */
+    external fun handoverValidated(ptr: Long): Boolean
+
+    /** Promote the candidate and release the old socket. */
+    external fun commitHandover(ptr: Long): Boolean
+
+    /** Drop the candidate; the primary socket was never replaced. */
+    external fun rollbackHandover(ptr: Long): Boolean
+
     /** Swap the TUN file descriptor when upgrading from Local Ad-Shield to Full Tunnel. */
     external fun updateTun(ptr: Long, tunFd: Int)
 

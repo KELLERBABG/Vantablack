@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,6 +21,7 @@ use parking_lot::Mutex;
 
 use super::dns_cache::{question_signature, DnsCache};
 use super::{seal_datagram, OpenOutcome, VpnIngress};
+use crate::ghost::net::pmtud::{self, PmtuSearch};
 
 pub trait MeshSender: Send + Sync {
     fn send_datagram(&self, wire: Vec<u8>);
@@ -45,7 +46,16 @@ pub struct ClientState {
     /// First time an identical query was forwarded and not yet answered: the
     /// RFC 8767 serve-stale clock.
     pending_dns: Mutex<HashMap<(Vec<u8>, u16, u16), Instant>>,
+    /// A6: path-MTU probe ladder over inner packet sizes.
+    pmtud: Mutex<PmtuSearch>,
+    /// `(id, seq, size)` of the one probe that is in flight.
+    pmtu_inflight: Mutex<Option<(u16, u16, u16, Instant)>>,
+    pmtu_seq: AtomicU16,
 }
+
+/// ICMP echo identifier used for path-MTU probes (byte-swapped port 0xBEEF,
+/// so an unrelated ping owned by another process cannot match by accident).
+const PMTU_PROBE_ID: u16 = 0xBEEF;
 
 impl ClientState {
     pub fn new(fingerprint: impl Into<String>, key: [u8; 32]) -> Self {
@@ -59,6 +69,9 @@ impl ClientState {
             last_inbound_ms: AtomicU64::new(0),
             dns: DnsCache::new(),
             pending_dns: Mutex::new(HashMap::new()),
+            pmtud: Mutex::new(PmtuSearch::new()),
+            pmtu_inflight: Mutex::new(None),
+            pmtu_seq: AtomicU16::new(1),
         }
     }
 
@@ -93,6 +106,77 @@ impl ClientState {
 
     pub fn current_epoch(&self) -> u32 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// A6 — build and seal the next path-MTU probe, if one is due.
+    ///
+    /// A probe that has been in flight for `timeout` counts as lost, which is
+    /// what feeds the ladder's blackhole detection. The returned datagram is
+    /// sealed exactly like user traffic, so the probe measures the real path
+    /// including the tunnel header, not a bare UDP ping.
+    pub fn pmtu_probe_wire(&self, now: Instant, timeout: Duration) -> Option<Vec<u8>> {
+        {
+            let mut inflight = self.pmtu_inflight.lock();
+            if let Some((_, _, size, at)) = *inflight {
+                if now.saturating_duration_since(at) < timeout {
+                    return None;
+                }
+                inflight.take();
+                drop(inflight);
+                self.pmtud.lock().on_loss(size);
+            }
+        }
+        self.seal_pmtu_probe(now)
+    }
+
+    /// A5 — a probe for a staged handover candidate. Unlike [`pmtu_probe_wire`]
+    /// this never returns `None` because another probe is in flight: the
+    /// candidate needs its own datagram, and the older probe is simply retired
+    /// (its reply would only have confirmed a size the ladder already knows).
+    pub fn pmtu_validation_probe(&self, now: Instant) -> Option<Vec<u8>> {
+        self.pmtu_inflight.lock().take();
+        self.seal_pmtu_probe(now)
+    }
+
+    fn seal_pmtu_probe(&self, now: Instant) -> Option<Vec<u8>> {
+        let size = self.pmtud.lock().next_probe();
+        let seq = self.pmtu_seq.fetch_add(1, Ordering::Relaxed);
+        let packet = pmtud::build_icmp_echo_probe(size, PMTU_PROBE_ID, seq)?;
+        let wire = seal_from_tun(self, &packet)?;
+        *self.pmtu_inflight.lock() = Some((PMTU_PROBE_ID, seq, size, now));
+        Some(wire)
+    }
+
+    /// A6 — a tunnel-delivered packet matched the in-flight probe.
+    ///
+    /// Returns true only for the reply to the probe that is actually in flight,
+    /// so late replies and unrelated pings cannot raise the confirmed size.
+    pub fn note_pmtu_reply(&self, ip_packet: &[u8]) -> bool {
+        let mut inflight = self.pmtu_inflight.lock();
+        let Some((id, seq, size, _)) = *inflight else {
+            return false;
+        };
+        if !pmtud::is_echo_reply_for(ip_packet, id, seq) {
+            return false;
+        }
+        inflight.take();
+        drop(inflight);
+        self.pmtud.lock().on_ack(size);
+        true
+    }
+
+    /// Confirmed inner MTU. Starts at the safe floor and only moves on proof.
+    pub fn confirmed_inner_mtu(&self) -> u16 {
+        self.pmtud.lock().confirmed()
+    }
+
+    pub fn pmtu_blackholed(&self) -> bool {
+        self.pmtud.lock().blackholed()
+    }
+
+    /// `(probes_sent, probes_acked)`.
+    pub fn pmtu_probes(&self) -> (u64, u64) {
+        self.pmtud.lock().probes()
     }
 
     pub fn tx_counter(&self) -> u64 {
@@ -252,6 +336,8 @@ fn deliver_outcome_to_tun(
             // through here, so the DNS cache is filled without a second call
             // site: a reply the resolver really sent is what gets learned.
             state.note_dns_reply(&ip_packet);
+            // A6: the same single delivery point confirms a path-MTU probe.
+            state.note_pmtu_reply(&ip_packet);
             match tun.write_packet(&ip_packet) {
                 Ok(_) => (true, advanced),
                 Err(_) => (false, advanced),
@@ -387,6 +473,88 @@ mod tests {
             wire.len()
         );
         assert!(GTF_BULK_SIZE >= wire.len());
+    }
+
+    #[test]
+    fn a_pmtu_probe_is_sealed_at_the_first_ladder_size() {
+        let c = ClientState::new("c", [4u8; 32]);
+        let now = Instant::now();
+        let wire = c
+            .pmtu_probe_wire(now, Duration::from_millis(500))
+            .expect("a probe is due at start");
+        let expected = crate::ghost::net::pmtud::PMTU_FLOOR + crate::ghost::net::pmtud::PMTU_STEP;
+        assert_eq!(
+            wire.len(),
+            expected as usize + TUNNEL_HDR_LEN + 16,
+            "the probe must be sealed like user traffic, at the ladder size"
+        );
+        assert!(
+            c.pmtu_probe_wire(now, Duration::from_millis(500)).is_none(),
+            "only one probe may be in flight"
+        );
+    }
+
+    #[test]
+    fn only_the_matching_echo_reply_raises_the_confirmed_mtu() {
+        let c = ClientState::new("c", [4u8; 32]);
+        let now = Instant::now();
+        c.pmtu_probe_wire(now, Duration::from_millis(500)).unwrap();
+        let seq = c.pmtu_seq.load(Ordering::Relaxed) - 1;
+        let size = crate::ghost::net::pmtud::PMTU_FLOOR + crate::ghost::net::pmtud::PMTU_STEP;
+
+        // A request, a wrong sequence, and an unrelated ping must not confirm.
+        let request = crate::ghost::net::pmtud::build_icmp_echo_probe(size, PMTU_PROBE_ID, seq)
+            .expect("probe");
+        assert!(!c.note_pmtu_reply(&request), "a request is not a reply");
+
+        let mut reply = request.clone();
+        reply[20] = 0; // echo reply
+        reply[12..16].copy_from_slice(&crate::ghost::net::pmtud::PMTU_PROBE_DST);
+        reply[16..20].copy_from_slice(&crate::ghost::net::pmtud::PMTU_PROBE_SRC);
+        // A reply to a different probe id must not confirm this one.
+        reply[24..26].copy_from_slice(&seq.wrapping_add(1).to_be_bytes());
+        reply[10] = 0;
+        reply[11] = 0;
+        let sum = crate::ghost::net::vpn::hub::internet_checksum(&reply[..20]);
+        reply[10..12].copy_from_slice(&sum.to_be_bytes());
+        assert!(!c.note_pmtu_reply(&reply), "wrong seq must not confirm");
+
+        let mut correct = crate::ghost::net::pmtud::build_icmp_echo_probe(size, PMTU_PROBE_ID, seq)
+            .expect("probe");
+        correct[20] = 0;
+        correct[12..16].copy_from_slice(&crate::ghost::net::pmtud::PMTU_PROBE_DST);
+        correct[16..20].copy_from_slice(&crate::ghost::net::pmtud::PMTU_PROBE_SRC);
+        correct[10] = 0;
+        correct[11] = 0;
+        let sum = crate::ghost::net::vpn::hub::internet_checksum(&correct[..20]);
+        correct[10..12].copy_from_slice(&sum.to_be_bytes());
+        assert!(c.note_pmtu_reply(&correct), "the in-flight reply confirms");
+        assert_eq!(c.confirmed_inner_mtu(), size);
+        assert!(
+            !c.note_pmtu_reply(&correct),
+            "a replay cannot confirm twice"
+        );
+    }
+
+    #[test]
+    fn a_probe_that_times_out_does_not_raise_the_confirmed_mtu() {
+        let c = ClientState::new("c", [4u8; 32]);
+        let now = Instant::now();
+        c.pmtu_probe_wire(now, Duration::from_millis(100)).unwrap();
+        assert_eq!(
+            c.confirmed_inner_mtu(),
+            crate::ghost::net::pmtud::PMTU_FLOOR
+        );
+        let next = c.pmtu_probe_wire(now + Duration::from_millis(101), Duration::from_millis(100));
+        assert!(
+            next.is_some(),
+            "a timed-out probe is retired and the ladder moves on"
+        );
+        assert_eq!(
+            c.confirmed_inner_mtu(),
+            crate::ghost::net::pmtud::PMTU_FLOOR,
+            "no proof, no raise"
+        );
     }
 
     fn dns_message(id: u16, name: &str, ttl: Option<u32>) -> Vec<u8> {

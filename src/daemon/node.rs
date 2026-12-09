@@ -1992,53 +1992,73 @@ pub(crate) async fn run_node(
             }
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 2048];
+                // A6: ACK-only TCP goes first, and a full queue drops data, not
+                // the ACKs that keep the download window open.
+                let mut queue = vantablack::ghost::net::pmtud::UplinkQueue::new(64);
+                let mut pmtu_at = std::time::Instant::now();
                 loop {
-                    let read: Option<usize> = tun.try_lock().ok().and_then(|mut g| {
-                        match TunDevice::read_packet(&mut *g, &mut buf) {
-                            Ok(n) if n > 0 => Some(n),
-                            _ => None, // WouldBlock / empty / dying device
-                        }
-                    });
-                    match read {
-                        Some(n) => {
-                            match vantablack::ghost::net::adblock::inspect_outbound_ipv4_packet(
-                                &buf[..n],
-                            ) {
-                                vantablack::ghost::net::adblock::PacketShieldVerdict::Allow => {}
-                                vantablack::ghost::net::adblock::PacketShieldVerdict::Block(
-                                    reply,
-                                ) => {
-                                    if let Some(ref nx_pkt) = reply {
-                                        if let Ok(g) = tun.try_lock() {
-                                            let _ = TunDevice::write_packet(&*g, nx_pkt);
-                                        }
+                    let mut read_any = false;
+                    // One wakeup, up to eight packets: the TUN is level-triggered,
+                    // so draining a burst here is what lets the queue reorder it.
+                    for _ in 0..8 {
+                        let read: Option<usize> = tun.try_lock().ok().and_then(|mut g| {
+                            match TunDevice::read_packet(&mut *g, &mut buf) {
+                                Ok(n) if n > 0 => Some(n),
+                                _ => None, // WouldBlock / empty / dying device
+                            }
+                        });
+                        let Some(n) = read else { break };
+                        read_any = true;
+                        match vantablack::ghost::net::adblock::inspect_outbound_ipv4_packet(
+                            &buf[..n],
+                        ) {
+                            vantablack::ghost::net::adblock::PacketShieldVerdict::Allow => {}
+                            vantablack::ghost::net::adblock::PacketShieldVerdict::Block(reply) => {
+                                if let Some(ref nx_pkt) = reply {
+                                    if let Ok(g) = tun.try_lock() {
+                                        let _ = TunDevice::write_packet(&*g, nx_pkt);
                                     }
-                                    continue;
-                                }
-                            }
-                            // A fresh cache hit, or a stale answer once the
-                            // resolver has been silent for 1.8 s (RFC 8767),
-                            // is answered locally instead of costing a tunnel
-                            // round trip.
-                            if let vpn::client::DnsAction::Answer(reply) = client.dns_plan(
-                                &buf[..n],
-                                std::time::Instant::now(),
-                                Duration::from_millis(1800),
-                            ) {
-                                if let Ok(g) = tun.try_lock() {
-                                    let _ = TunDevice::write_packet(&*g, &reply);
                                 }
                                 continue;
-                            }
-                            let Some(wire) = vpn::client::seal_from_tun(&client, &buf[..n]) else {
-                                sleep(Duration::from_millis(2)).await;
-                                continue;
-                            };
-                            if tx.send(wire).await.is_err() {
-                                return; // sender half gone
                             }
                         }
-                        None => sleep(Duration::from_millis(2)).await,
+                        // A fresh cache hit, or a stale answer once the
+                        // resolver has been silent for 1.8 s (RFC 8767),
+                        // is answered locally instead of costing a tunnel
+                        // round trip.
+                        if let vpn::client::DnsAction::Answer(reply) = client.dns_plan(
+                            &buf[..n],
+                            std::time::Instant::now(),
+                            Duration::from_millis(1800),
+                        ) {
+                            if let Ok(g) = tun.try_lock() {
+                                let _ = TunDevice::write_packet(&*g, &reply);
+                            }
+                            continue;
+                        }
+                        if let Some(wire) = vpn::client::seal_from_tun(&client, &buf[..n]) {
+                            queue.push(wire);
+                        }
+                    }
+                    // A6: one path-MTU probe per second. The reply comes back
+                    // through the normal delivery path and confirms the size.
+                    if pmtu_at.elapsed() >= Duration::from_secs(1) {
+                        pmtu_at = std::time::Instant::now();
+                        let now = std::time::Instant::now();
+                        if let Some(wire) = client.pmtu_probe_wire(now, Duration::from_millis(900))
+                        {
+                            queue.push(wire);
+                        }
+                    }
+                    let mut batch = Vec::new();
+                    queue.drain(16, &mut batch);
+                    for wire in batch {
+                        if tx.send(wire).await.is_err() {
+                            return; // sender half gone
+                        }
+                    }
+                    if !read_any {
+                        sleep(Duration::from_millis(2)).await;
                     }
                 }
             });

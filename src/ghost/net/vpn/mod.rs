@@ -30,6 +30,7 @@ use parking_lot::Mutex;
 pub mod android_jni;
 pub mod client;
 pub mod dns_cache;
+pub mod handover;
 pub mod hub;
 
 pub use netstack::{Done, Headroom};

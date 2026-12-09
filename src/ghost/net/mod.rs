@@ -39,6 +39,7 @@ pub mod metabolic;
 #[cfg(feature = "research")]
 pub mod model_gossip;
 pub mod orbit;
+pub mod pmtud;
 #[cfg(feature = "research")]
 pub mod polysemy;
 pub mod pow;

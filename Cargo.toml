@@ -1,6 +1,6 @@
 [package]
 name = "vantablack"
-version = "3.8.24"
+version = "3.8.25"
 edition = "2021"
 description = "Post-quantum, cryptographically layered WAN mesh routing node."
 homepage = "https://vantablack.kellersystems.dev/"
@@ -127,6 +127,10 @@ strip = "symbols"
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { version = "0.21", default-features = false }
+# A4: epoll/eventfd, recvmmsg/sendmmsg and setpriority need the correct bionic
+# struct layouts (mmsghdr differs between 32- and 64-bit). `libc` is already in
+# the graph through socket2, so this adds no new crate.
+libc = "0.2"
 
 [dependencies]
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }

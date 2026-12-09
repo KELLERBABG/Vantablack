@@ -60,20 +60,276 @@ pub(crate) fn canonicalize_addr(addr: std::net::SocketAddr) -> std::net::SocketA
 
 use std::ffi::c_void;
 
-#[repr(C)]
-struct PollFd {
-    fd: i32,
-    events: i16,
-    revents: i16,
-}
-
-const POLLIN: i16 = 1;
-
 extern "C" {
     fn read(fd: i32, buf: *mut c_void, len: usize) -> isize;
     fn write(fd: i32, buf: *const c_void, len: usize) -> isize;
-    fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
     fn __android_log_print(prio: i32, tag: *const u8, fmt: *const u8, ...) -> i32;
+}
+
+/// A4 — epoll + eventfd readiness.
+///
+/// The old path called `poll(fd, 50 ms)` for every packet: a 20 Hz idle wakeup
+/// that kept the CPU out of deep sleep and cost a syscall per packet even when
+/// the TUN was hot. The TUN fd and an `eventfd` are registered once in an epoll
+/// set; the eventfd is the only way to break a blocked wait, which is what
+/// `shutdown()` and a `set_fd()` swap need.
+#[cfg(target_os = "android")]
+fn ensure_epoll(
+    epoll: &std::sync::atomic::AtomicI32,
+    wake_fd: &std::sync::atomic::AtomicI32,
+) -> Option<(i32, i32)> {
+    let ep = epoll.load(Ordering::Acquire);
+    if ep >= 0 {
+        return Some((ep, wake_fd.load(Ordering::Acquire)));
+    }
+    unsafe {
+        let ep = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+        if ep < 0 {
+            return None;
+        }
+        let wf = libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC);
+        if wf < 0 {
+            libc::close(ep);
+            return None;
+        }
+        let mut ev = libc::epoll_event {
+            events: libc::EPOLLIN as u32,
+            u64: wf as u64,
+        };
+        if libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, wf, &mut ev) < 0 {
+            libc::close(wf);
+            libc::close(ep);
+            return None;
+        }
+        epoll.store(ep, Ordering::Release);
+        wake_fd.store(wf, Ordering::Release);
+        Some((ep, wf))
+    }
+}
+
+/// A4 — batching syscalls (bionic, API 21+).
+///
+/// `libc` supplies the real `mmsghdr`/`sockaddr_in` layouts, which differ
+/// between 32-bit and 64-bit Android; hand-rolled structs would be one ABI typo
+/// away from corrupting the receive path.
+mod batch {
+    use std::ffi::c_void;
+    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+    use std::os::unix::io::AsRawFd;
+
+    pub const BUF_LEN: usize = 2048;
+
+    /// Up to `max` datagrams in one syscall. Returns `(slot, len, src)`.
+    /// Falls back to one `recv_from` when `recvmmsg` is unavailable.
+    pub fn recv_many(
+        sock: &UdpSocket,
+        bufs: &mut [[u8; BUF_LEN]],
+        max: usize,
+    ) -> Vec<(usize, usize, SocketAddr)> {
+        let max = max.min(bufs.len());
+        if max == 0 {
+            return Vec::new();
+        }
+        let mut iovs: Vec<libc::iovec> = bufs[..max]
+            .iter_mut()
+            .map(|b| libc::iovec {
+                iov_base: b.as_mut_ptr() as *mut c_void,
+                iov_len: b.len(),
+            })
+            .collect();
+        let mut names: Vec<libc::sockaddr_storage> =
+            (0..max).map(|_| unsafe { std::mem::zeroed() }).collect();
+        let mut hdrs: Vec<libc::mmsghdr> = (0..max)
+            .map(|i| unsafe {
+                let mut h: libc::mmsghdr = std::mem::zeroed();
+                h.msg_hdr.msg_name = &mut names[i] as *mut libc::sockaddr_storage as *mut c_void;
+                h.msg_hdr.msg_namelen =
+                    std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                h.msg_hdr.msg_iov = &mut iovs[i];
+                h.msg_hdr.msg_iovlen = 1;
+                h
+            })
+            .collect();
+        let zero = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let got = unsafe {
+            libc::recvmmsg(
+                sock.as_raw_fd(),
+                hdrs.as_mut_ptr(),
+                max as u32,
+                0,
+                &zero as *const libc::timespec as *mut libc::timespec,
+            )
+        };
+        if got <= 0 {
+            // ENOSYS on an old kernel, EINVAL on a broken libc, or an empty
+            // read: keep the single-frame path as the fallback.
+            let mut single = [0u8; BUF_LEN];
+            return match sock.recv_from(&mut single) {
+                Ok((n, src)) => {
+                    let n = n.min(BUF_LEN);
+                    bufs[0][..n].copy_from_slice(&single[..n]);
+                    vec![(0, n, src)]
+                }
+                Err(_) => Vec::new(),
+            };
+        }
+        let mut out = Vec::with_capacity(got as usize);
+        for i in 0..got as usize {
+            let len = hdrs[i].msg_len as usize;
+            if len == 0 || len > BUF_LEN {
+                continue;
+            }
+            if names[i].ss_family as i32 != libc::AF_INET {
+                continue; // the tunnel is IPv4-only (C3)
+            }
+            let sin = unsafe {
+                &*(&names[i] as *const libc::sockaddr_storage as *const libc::sockaddr_in)
+            };
+            let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+            out.push((
+                i,
+                len,
+                SocketAddr::V4(SocketAddrV4::new(ip, u16::from_be(sin.sin_port))),
+            ));
+        }
+        out
+    }
+
+    /// All `frames` in one `sendmmsg`. Returns how many the kernel accepted.
+    pub fn send_many(sock: &UdpSocket, frames: &[(Vec<u8>, SocketAddr)]) -> usize {
+        if frames.is_empty() {
+            return 0;
+        }
+        let mut iovs: Vec<libc::iovec> = frames
+            .iter()
+            .map(|(f, _)| libc::iovec {
+                iov_base: f.as_ptr() as *mut c_void,
+                iov_len: f.len(),
+            })
+            .collect();
+        let mut names: Vec<libc::sockaddr_in> = frames
+            .iter()
+            .map(|(_, a)| {
+                let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                if let SocketAddr::V4(v4) = a {
+                    sin.sin_family = libc::AF_INET as u16;
+                    sin.sin_port = v4.port().to_be();
+                    sin.sin_addr.s_addr = u32::from(*v4.ip()).to_be();
+                }
+                sin
+            })
+            .collect();
+        let mut hdrs: Vec<libc::mmsghdr> = (0..frames.len())
+            .map(|i| unsafe {
+                let mut h: libc::mmsghdr = std::mem::zeroed();
+                h.msg_hdr.msg_name = &mut names[i] as *mut libc::sockaddr_in as *mut c_void;
+                h.msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+                h.msg_hdr.msg_iov = &mut iovs[i];
+                h.msg_hdr.msg_iovlen = 1;
+                h
+            })
+            .collect();
+        let sent =
+            unsafe { libc::sendmmsg(sock.as_raw_fd(), hdrs.as_mut_ptr(), frames.len() as u32, 0) };
+        if sent <= 0 {
+            // Old libc or a transient error: fall back to one send per frame.
+            return frames
+                .iter()
+                .filter(|(f, a)| sock.send_to(f, a).is_ok())
+                .count();
+        }
+        sent as usize
+    }
+}
+
+/// A4 — Android Dynamic Performance Framework hint (API 33+), best effort.
+///
+/// ADPF wants the actual work duration per pump iteration so the platform can
+/// raise the CPU frequency ahead of a burst instead of after it. The symbols are
+/// looked up at runtime: a device below API 33 has no `libandroid` session API,
+/// and that must not break the pump.
+mod adpf {
+    use std::ffi::{c_char, c_void, CString};
+    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::sync::OnceLock;
+
+    static SESSION: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+    type GetManager = unsafe extern "C" fn() -> *mut c_void;
+    type CreateSession = unsafe extern "C" fn(*mut c_void, *const i32, usize) -> *mut c_void;
+    type ReportWork = unsafe extern "C" fn(*mut c_void, i64) -> i32;
+
+    struct Api {
+        manager: *mut c_void,
+        create: CreateSession,
+        report: ReportWork,
+    }
+    unsafe impl Send for Api {}
+    unsafe impl Sync for Api {}
+
+    fn api() -> Option<&'static Api> {
+        static API: OnceLock<Option<Api>> = OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let name = CString::new("libandroid.so").ok()?;
+            let lib = libc::dlopen(name.as_ptr(), libc::RTLD_NOW);
+            if lib.is_null() {
+                return None;
+            }
+            let get_manager: GetManager = std::mem::transmute(libc::dlsym(
+                lib,
+                b"APerformanceHint_getManager\0".as_ptr() as *const c_char,
+            ));
+            let create: CreateSession = std::mem::transmute(libc::dlsym(
+                lib,
+                b"APerformanceHint_createSession\0".as_ptr() as *const c_char,
+            ));
+            let report: ReportWork = std::mem::transmute(libc::dlsym(
+                lib,
+                b"APerformanceHint_reportActualWorkDuration\0".as_ptr() as *const c_char,
+            ));
+            let manager = get_manager();
+            if manager.is_null() {
+                return None;
+            }
+            Some(Api {
+                manager,
+                create,
+                report,
+            })
+        })
+        .as_ref()
+    }
+
+    /// Bind the current thread to a hint session, once.
+    pub fn attach() {
+        if !SESSION.load(Ordering::Acquire).is_null() {
+            return;
+        }
+        let Some(api) = api() else { return };
+        let tid = unsafe { libc::gettid() };
+        unsafe {
+            let session = (api.create)(api.manager, &tid as *const i32, 1);
+            if !session.is_null() {
+                SESSION.store(session, Ordering::Release);
+            }
+        }
+    }
+
+    /// Report how long the last pump iteration took.
+    pub fn report(nanos: i64) {
+        let session = SESSION.load(Ordering::Acquire);
+        if session.is_null() || nanos <= 0 {
+            return;
+        }
+        if let Some(api) = api() {
+            unsafe {
+                (api.report)(session, nanos);
+            }
+        }
+    }
 }
 
 macro_rules! alog {
@@ -92,6 +348,9 @@ macro_rules! alog {
 pub struct AndroidTun {
     fd: std::sync::atomic::AtomicI32,
     running: Arc<AtomicBool>,
+    epoll: std::sync::atomic::AtomicI32,
+    wake_fd: std::sync::atomic::AtomicI32,
+    registered: std::sync::atomic::AtomicI32,
 }
 
 unsafe impl Send for AndroidTun {}
@@ -102,11 +361,28 @@ impl AndroidTun {
         Self {
             fd: std::sync::atomic::AtomicI32::new(fd),
             running: Arc::new(AtomicBool::new(true)),
+            epoll: std::sync::atomic::AtomicI32::new(-1),
+            wake_fd: std::sync::atomic::AtomicI32::new(-1),
+            registered: std::sync::atomic::AtomicI32::new(-1),
         }
     }
 
     pub fn set_fd(&self, fd: i32) {
         self.fd.store(fd, Ordering::Release);
+        // The old fd is gone; `read_packet` re-registers lazily.
+        self.registered.store(-1, Ordering::Release);
+        self.wake();
+    }
+
+    /// Break a blocked epoll wait (stop, or a fd swap).
+    pub fn wake(&self) {
+        let wf = self.wake_fd.load(Ordering::Acquire);
+        if wf >= 0 {
+            let one: u64 = 1;
+            unsafe {
+                libc::write(wf, &one as *const u64 as *const c_void, 8);
+            }
+        }
     }
 }
 
@@ -117,17 +393,62 @@ impl TunDevice for AndroidTun {
             std::thread::sleep(Duration::from_millis(20));
             return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
         }
-        let mut pfd = PollFd {
-            fd,
-            events: POLLIN,
-            revents: 0,
-        };
-        let ready = unsafe { poll(&mut pfd, 1, 50) };
-        if ready == 0 {
-            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
-        }
-        if ready < 0 {
-            return Err(std::io::Error::last_os_error());
+        if let Some((ep, wf)) = ensure_epoll(&self.epoll, &self.wake_fd) {
+            if self.registered.load(Ordering::Acquire) != fd {
+                unsafe {
+                    let old = self.registered.load(Ordering::Acquire);
+                    if old >= 0 {
+                        let _ = libc::epoll_ctl(ep, libc::EPOLL_CTL_DEL, old, std::ptr::null_mut());
+                    }
+                    let mut ev = libc::epoll_event {
+                        events: libc::EPOLLIN as u32,
+                        u64: fd as u64,
+                    };
+                    if libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, fd, &mut ev) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    self.registered.store(fd, Ordering::Release);
+                }
+            }
+            let mut events = [libc::epoll_event { events: 0, u64: 0 }; 2];
+            let ready = unsafe { libc::epoll_wait(ep, events.as_mut_ptr(), 2, 50) };
+            if ready == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+            }
+            if ready < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut tun_ready = false;
+            for ev in events.iter().take(ready as usize) {
+                if ev.u64 == wf as u64 {
+                    // Woken on purpose: consume the counter and report idle.
+                    let mut one: u64 = 0;
+                    unsafe {
+                        libc::read(wf, &mut one as *mut u64 as *mut c_void, 8);
+                    }
+                    return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                }
+                if ev.u64 == fd as u64 {
+                    tun_ready = true;
+                }
+            }
+            if !tun_ready {
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+            }
+        } else {
+            // epoll is unavailable: keep the old one-fd poll as the fallback.
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
+            if ready == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+            }
+            if ready < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
         }
         let n = unsafe { read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
         if n < 0 {
@@ -158,6 +479,7 @@ impl TunDevice for AndroidTun {
 
     fn shutdown(&self) {
         self.running.store(false, Ordering::Relaxed);
+        self.wake();
     }
 
     fn name(&self) -> &str {
@@ -426,6 +748,16 @@ pub struct AndroidCore {
     >,
     pub circuit_id: u64,
     pub multi_hop_logged: AtomicBool,
+    /// A6: timestamp of the last path-MTU probe on the live socket.
+    pub pmtu_last: Mutex<std::time::Instant>,
+    /// A5: make-before-break state. The primary keeps carrying traffic until
+    /// a staged candidate is proven, and a failed candidate never disturbs it.
+    pub handover: Mutex<crate::ghost::net::vpn::handover::HandoverLadder>,
+    /// A5: the candidate socket while a handover is in flight. It is owned here
+    /// so the primary `sock` is untouched until `commitHandover`.
+    pub pending_sock: Mutex<Option<Arc<UdpSocket>>>,
+    /// A5: set once the candidate delivered a frame before the commit.
+    pub handover_validated: AtomicBool,
 }
 
 impl AndroidCore {
@@ -1274,7 +1606,29 @@ fn is_tunnel_healthy(core: &AndroidCore) -> bool {
     now_ms.saturating_sub(last_in) < 30_000
 }
 
+/// A5 — before the commit, the staged candidate is validated by the first
+/// frame that arrives on it. That frame is the reply to the probe sent by
+/// `stageSocket`; the session itself never moves, so promoting a working path
+/// cannot reorder or replay user data. The probe reply is consumed here and
+/// only this one probe can be waiting: nothing else is sent on a staged socket
+/// before the commit.
+fn validate_candidate(core: &mut AndroidCore) {
+    if let Some(candidate) = core.pending_sock.lock().clone() {
+        let _ = candidate.set_read_timeout(Some(Duration::from_millis(1)));
+        let mut probe = [0u8; 2048];
+        if let Ok((n, _)) = candidate.recv_from(&mut probe) {
+            if n >= MIN_FRAME_SIZE {
+                core.handover_validated.store(true, Ordering::Release);
+                core.handover.lock().commit();
+                alog!("handover: candidate path validated ({} B frame)", n);
+            }
+        }
+    }
+}
+
 pub fn drain_once(core: &mut AndroidCore, buf: &mut [u8]) -> bool {
+    validate_candidate(core);
+
     let Some(sock) = core.sock.as_ref().cloned() else {
         std::thread::sleep(Duration::from_millis(50));
         return false;
@@ -1283,6 +1637,42 @@ pub fn drain_once(core: &mut AndroidCore, buf: &mut [u8]) -> bool {
     let (n, raw_src) = match sock.recv_from(buf) {
         Ok(res) => res,
         Err(_) => return false,
+    };
+    handle_downlink(core, buf, n, raw_src)
+}
+
+/// A4 — receive up to `max` datagrams with one `recvmmsg` syscall.
+///
+/// `recvmmsg` is a bionic syscall since API 21; if it is refused (ENOSYS on an
+/// old kernel, EINVAL on a broken libc) the helper falls back to one `recv_from`
+/// so behaviour never depends on it.
+pub fn drain_batch(core: &mut AndroidCore, max: usize) -> usize {
+    validate_candidate(core);
+    let Some(sock) = core.sock.as_ref().cloned() else {
+        return 0;
+    };
+    let mut bufs = vec![[0u8; 2048]; max.max(1)];
+    let received = batch::recv_many(&sock, &mut bufs, max);
+    let mut handled = 0;
+    for (slot, n, src) in received {
+        if n == 0 {
+            continue;
+        }
+        if handle_downlink(core, &mut bufs[slot], n, src) {
+            handled += 1;
+        }
+    }
+    handled
+}
+
+fn handle_downlink(
+    core: &mut AndroidCore,
+    buf: &mut [u8],
+    n: usize,
+    raw_src: std::net::SocketAddr,
+) -> bool {
+    let Some(sock) = core.sock.as_ref().cloned() else {
+        return false;
     };
     let src = canonicalize_addr(raw_src);
     if crate::ghost::net::stun::is_stun_packet(&buf[..n]) {
@@ -1648,6 +2038,12 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_init(
         relay_ratchets: Mutex::new(std::collections::HashMap::new()),
         circuit_id: rand::random::<u64>() | 1,
         multi_hop_logged: AtomicBool::new(false),
+        pmtu_last: Mutex::new(std::time::Instant::now()),
+        handover: Mutex::new(crate::ghost::net::vpn::handover::HandoverLadder::new(
+            crate::ghost::net::vpn::handover::DEFAULT_HANDOVER_WINDOW,
+        )),
+        pending_sock: Mutex::new(None),
+        handover_validated: AtomicBool::new(false),
     });
     Box::into_raw(core) as jlong
 }
@@ -2014,6 +2410,10 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_sendKeepalives(
             targets.push((hub, k, sh));
         }
     }
+    // A4: build every frame first, then hand the whole batch to one
+    // `sendmmsg`. Keepalives go to every known peer at once, so this turns N
+    // syscalls into one.
+    let mut pending: Vec<(Vec<u8>, std::net::SocketAddr)> = Vec::with_capacity(targets.len());
     for (peer, key, sh) in targets {
         let is_hub = core.hub_addr == Some(peer);
         let (epoch, ctr, seal_key) = if is_hub {
@@ -2035,7 +2435,11 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_sendKeepalives(
             NonceDirection::InitiatorToResponder,
             GHOST_KA_MAGIC,
         );
-        let _ = sock.send_to(&frame, peer);
+        pending.push((frame, peer));
+    }
+    let sent = batch::send_many(sock, &pending);
+    if sent < pending.len() {
+        alog!("sendKeepalives: {sent}/{} datagrams sent", pending.len());
     }
 }
 
@@ -2275,8 +2679,54 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_pump(
     if core.stop.load(Ordering::Relaxed) {
         return;
     }
+    // A4: the pump is the latency-critical thread. Raise its priority once
+    // (nice -8 is best effort — the platform may refuse) and bind an ADPF hint
+    // session so the scheduler sees the real work duration.
+    static PRIORITY: std::sync::Once = std::sync::Once::new();
+    PRIORITY.call_once(|| {
+        let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -8) };
+        if rc == 0 {
+            alog!("pump: nice -8 applied; epoll + eventfd readiness active");
+        } else {
+            alog!(
+                "pump: nice -8 refused ({}), default priority kept",
+                std::io::Error::last_os_error()
+            );
+        }
+        adpf::attach();
+    });
+    let started = std::time::Instant::now();
+
     let mut buf = [0u8; 2048];
     pump_once(core, &mut buf);
+
+    // A5: a candidate that never proved itself must not linger. Kotlin polls
+    // `handoverValidated` and rolls back, but the native side must also stop
+    // reading from a dead candidate if Kotlin dies first.
+    if core.handover.lock().expire(std::time::Instant::now()) {
+        core.pending_sock.lock().take();
+    }
+
+    // A6: one path-MTU probe per second on the live socket. The reply arrives
+    // through the normal drain path and confirms the size.
+    let due = {
+        let mut at = core.pmtu_last.lock();
+        if at.elapsed() >= Duration::from_secs(1) {
+            *at = std::time::Instant::now();
+            true
+        } else {
+            false
+        }
+    };
+    if due {
+        let now = std::time::Instant::now();
+        if let Some(wire) = core.state.pmtu_probe_wire(now, Duration::from_millis(900)) {
+            if let (Some(sock), Some(hub)) = (core.sock.as_ref(), core.hub_addr) {
+                let _ = sock.send_to(&wire, hub);
+            }
+        }
+    }
+    adpf::report(started.elapsed().as_nanos() as i64);
 }
 
 #[no_mangle]
@@ -2291,13 +2741,13 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_drain(
     if core.stop.load(Ordering::Relaxed) {
         return 0;
     }
-    let mut buf = [0u8; 2048];
+    // A4: one `recvmmsg` for the whole burst instead of one `recv_from` per
+    // datagram; the second call catches a burst that arrived while the first was
+    // being decrypted. `drain_once` remains for the single-frame callers.
     let mut received = false;
-    for _ in 0..16 {
-        if drain_once(core, &mut buf) {
+    for _ in 0..2 {
+        if drain_batch(core, 8) > 0 {
             received = true;
-        } else {
-            break;
         }
     }
     received as jboolean
@@ -2499,4 +2949,112 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_recordHandover(
     _ptr: jlong,
 ) {
     HANDOVER_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A5 — stage a candidate socket without touching the live one.
+///
+/// Kotlin creates and protects a second UDP socket, detaches its fd and passes
+/// it here. Ownership of the fd moves into the core; the primary socket keeps
+/// carrying traffic until [`commitHandover`]. A probe is sent immediately so
+/// the hub's reply lands on the candidate and proves the new path.
+#[no_mangle]
+pub extern "system" fn Java_dev_globalghost_net_GhostCore_stageSocket(
+    _env: JNIEnv,
+    _class: JClass,
+    ptr: jlong,
+    fd: jint,
+) -> jboolean {
+    use std::os::unix::io::FromRawFd;
+    let Some(core) = (unsafe { (ptr as *mut AndroidCore).as_mut() }) else {
+        return 0;
+    };
+    if fd < 0 || core.sock.is_none() {
+        return 0;
+    }
+    if core.pending_sock.lock().is_some() {
+        return 0; // one candidate at a time: two callbacks cannot half-swap
+    }
+    let sock = unsafe { UdpSocket::from_raw_fd(fd) };
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
+    let candidate = Arc::new(sock);
+    core.handover_validated.store(false, Ordering::Release);
+    core.handover.lock().begin(None, std::time::Instant::now());
+    *core.pending_sock.lock() = Some(Arc::clone(&candidate));
+
+    let now = std::time::Instant::now();
+    if let (Some(hub), Some(wire)) = (core.hub_addr, core.state.pmtu_validation_probe(now)) {
+        if let Err(e) = candidate.send_to(&wire, hub) {
+            alog!("handover: candidate probe failed to send: {}", e);
+        }
+    }
+    alog!("handover: candidate staged, primary still live");
+    1
+}
+
+/// A6 — confirmed inner MTU. Kotlin rebuilds the TUN with this size when the
+/// path is proven smaller than 1280, which is the only way an inner MTU can
+/// change (`VpnService.Builder.setMtu` is not adjustable on a live TUN).
+#[no_mangle]
+pub extern "system" fn Java_dev_globalghost_net_GhostCore_pmtuMtu(
+    _env: JNIEnv,
+    _class: JClass,
+    ptr: jlong,
+) -> jint {
+    let Some(core) = (unsafe { (ptr as *const AndroidCore).as_ref() }) else {
+        return crate::ghost::net::vpn::TUN_MTU as jint;
+    };
+    core.state.confirmed_inner_mtu() as jint
+}
+
+/// A5 — true once the candidate delivered a frame. Kotlin waits on this.
+#[no_mangle]
+pub extern "system" fn Java_dev_globalghost_net_GhostCore_handoverValidated(
+    _env: JNIEnv,
+    _class: JClass,
+    ptr: jlong,
+) -> jboolean {
+    let Some(core) = (unsafe { (ptr as *const AndroidCore).as_ref() }) else {
+        return 0;
+    };
+    core.handover_validated.load(Ordering::Acquire) as jboolean
+}
+
+/// A5 — promote the candidate. The old socket closes when its last `Arc` drops.
+#[no_mangle]
+pub extern "system" fn Java_dev_globalghost_net_GhostCore_commitHandover(
+    _env: JNIEnv,
+    _class: JClass,
+    ptr: jlong,
+) -> jboolean {
+    let Some(core) = (unsafe { (ptr as *mut AndroidCore).as_mut() }) else {
+        return 0;
+    };
+    let Some(candidate) = core.pending_sock.lock().take() else {
+        return 0;
+    };
+    core.sock = Some(candidate);
+    core.handover.lock().commit();
+    core.handover_validated.store(false, Ordering::Release);
+    HANDOVER_COUNT.fetch_add(1, Ordering::Relaxed);
+    alog!("handover: candidate promoted, old socket released");
+    1
+}
+
+/// A5 — drop the candidate. The primary socket was never replaced.
+#[no_mangle]
+pub extern "system" fn Java_dev_globalghost_net_GhostCore_rollbackHandover(
+    _env: JNIEnv,
+    _class: JClass,
+    ptr: jlong,
+) -> jboolean {
+    let Some(core) = (unsafe { (ptr as *mut AndroidCore).as_mut() }) else {
+        return 0;
+    };
+    let had_candidate = core.pending_sock.lock().take().is_some();
+    let rolled_back = core.handover.lock().rollback();
+    core.handover_validated.store(false, Ordering::Release);
+    if had_candidate {
+        alog!("handover: candidate rolled back, primary unchanged");
+    }
+    (had_candidate && rolled_back) as jboolean
 }
