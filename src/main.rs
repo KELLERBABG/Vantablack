@@ -52,12 +52,11 @@ use vantablack::ghost::{
             build_negotiated_handshake_pdu, build_negotiated_response_pdu, build_response_pdu,
             build_response_pdu_suite, build_uniform_handshake_pdu, build_uniform_response_pdu,
             derive_hybrid_master_key_with_psk, derive_hybrid_master_key_with_suite,
-            derive_hybrid_master_key_with_transcript, generate_kyber768_keypair,
-            generate_kyber_keypair, generate_x25519_keypair, kyber768_decapsulate,
-            kyber768_encapsulate, kyber_encapsulate, negotiate_cipher_suite,
-            negotiated_response_len, parse_handshake_pdu, parse_handshake_pdu_suite,
-            parse_negotiated_handshake_pdu, parse_negotiated_response_pdu, parse_response_pdu,
-            parse_response_pdu_suite, parse_uniform_handshake_pdu, parse_uniform_response_pdu,
+            derive_hybrid_master_key_with_transcript, kyber768_decapsulate, kyber768_encapsulate,
+            kyber_encapsulate, negotiate_cipher_suite, negotiated_response_len,
+            parse_handshake_pdu, parse_handshake_pdu_suite, parse_negotiated_handshake_pdu,
+            parse_negotiated_response_pdu, parse_response_pdu, parse_response_pdu_suite,
+            parse_uniform_handshake_pdu, parse_uniform_response_pdu,
             uniform_handshake_signed_material, uniform_response_signed_material, HybridCipherSuite,
             HANDSHAKE_BLOB_LEN, HANDSHAKE_NEGOTIATION_MAGIC, HANDSHAKE_V3_MAGIC, RESPONSE_BLOB_LEN,
             RESPONSE_NEGOTIATION_MAGIC, RESPONSE_V3_MAGIC,
@@ -99,6 +98,13 @@ use vantablack::ghost::{
 #[cfg(feature = "vpn")]
 use vpn::{hub::VPN_PAYLOAD_MAGIC, tun::TunDevice};
 use vpn::{init_vpn_mode_with_rotator, VpnMode};
+
+// Handshake key generation stays available to the daemon's own tests; the
+// production handshake path takes pre-generated keys from the key pool.
+#[cfg(test)]
+use vantablack::ghost::layers::l1_kem::{
+    generate_kyber768_keypair, generate_kyber_keypair, generate_x25519_keypair,
+};
 
 const GHOST_PEX_MAGIC: &[u8] = b"GHOST_PEX_____";
 const GHOST_PEX_V2_MAGIC: &[u8] = b"GHOST_PEX2____";

@@ -150,22 +150,27 @@ mod batch {
                 h
             })
             .collect();
-        let zero = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
         let got = unsafe {
             libc::recvmmsg(
                 sock.as_raw_fd(),
                 hdrs.as_mut_ptr(),
                 max as u32,
-                0,
-                &zero as *const libc::timespec as *mut libc::timespec,
+                libc::MSG_WAITFORONE,
+                std::ptr::null_mut(),
             )
         };
         if got <= 0 {
-            // ENOSYS on an old kernel, EINVAL on a broken libc, or an empty
-            // read: keep the single-frame path as the fallback.
+            let err = std::io::Error::last_os_error();
+            if got < 0
+                && matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                )
+            {
+                return Vec::new();
+            }
+            // ENOSYS on an old kernel or EINVAL on a broken libc: keep the
+            // single-frame path as the fallback.
             let mut single = [0u8; BUF_LEN];
             return match sock.recv_from(&mut single) {
                 Ok((n, src)) => {

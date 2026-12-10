@@ -15,6 +15,7 @@
 
 pub mod l0_identity;
 
+pub mod keypool;
 pub mod l10_qel;
 pub mod l1_kem;
 pub mod l2_aead;

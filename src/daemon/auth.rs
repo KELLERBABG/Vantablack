@@ -171,7 +171,11 @@ pub(crate) async fn initiate_handshake(
     t: SocketAddr,
     pending_hs: &PendingHandshakes,
 ) {
-    let (xs, xp) = generate_x25519_keypair();
+    // Track B2: pop pre-generated ephemeral keys instead of running two KEM
+    // key generations on the packet thread. `take()` never blocks: an empty
+    // stock falls back to generating inline, exactly as before.
+    let keys = vantablack::ghost::layers::keypool::take();
+    let (xs, xp) = (keys.x_secret, keys.x_public);
 
     if vantablack::ghost::net::pow::is_enabled() {
         let payload = super::experimental::pow_token_payload(
@@ -198,7 +202,7 @@ pub(crate) async fn initiate_handshake(
     }
 
     if uniform_handshake_enabled() {
-        let (kp, ks) = generate_kyber_keypair();
+        let (kp, ks) = (keys.kem512_public, keys.kem512_secret);
         let pdu = build_uniform_handshake_pdu(
             &nc.identity.public_key_bytes(),
             |d| nc.identity.sign(d).to_bytes(),
@@ -229,8 +233,8 @@ pub(crate) async fn initiate_handshake(
         tracing::info!(target = %t, "Uniform handshake sent");
         return;
     }
-    let (kp512, ks512) = generate_kyber_keypair();
-    let (kp768, ks768) = generate_kyber768_keypair();
+    let (kp512, ks512) = (keys.kem512_public, keys.kem512_secret);
+    let (kp768, ks768) = (keys.kem768_public, keys.kem768_secret);
     let supported = vec![
         HybridCipherSuite::X25519MlKem768V3,
         HybridCipherSuite::X25519MlKem512V2,
