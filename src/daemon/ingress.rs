@@ -1019,7 +1019,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "vpn"))]
     mod b1_gso {
         use super::*;
 
