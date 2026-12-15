@@ -1,0 +1,611 @@
+//! Boomerang home-exits — `Phone → Guard → Middle → Home PC → Internet`.
+//!
+//! Public exits are the most expensive and most legally exposed part of any
+//! anonymity network, and the sites you actually use treat them accordingly: a
+//! shared exit address is a CAPTCHA, a login challenge or a streaming block. The
+//! obvious fix is to stop using someone else's exit.
+//!
+//! A **home exit** is your own always-on machine, registered as the last hop of a
+//! three-relay circuit. The two public relays see an encrypted circuit that ends
+//! at your home; your home decrypts the last layer and makes the outbound
+//! connection from your own residential address. So:
+//!
+//! * no public exit carries your traffic or your liability;
+//! * websites see a normal residential address, so banking and streaming work;
+//! * a hostile Wi-Fi sees only the first hop.
+//!
+//! The planner is deliberately conservative, because a home exit that is chosen
+//! badly is worse than a public one:
+//!
+//! * all three hops must be **distinct nodes**;
+//! * the guard and middle must sit in **different networks** from each other and
+//!   from the home exit (otherwise one ISP sees the whole circuit);
+//! * descriptors **expire** — a stale address is an attacker's opportunity;
+//! * selection is **seeded per epoch**, so two devices in one fleet pick the same
+//!   circuit without a coordinator, and the choice is not a stable fingerprint.
+
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
+
+use crate::ghost::net::discovery::CAP_HOME_EXIT;
+
+pub const DESCRIPTOR_MAX_AGE_SECS: u64 = 900;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayDescriptor {
+    pub node_id: String,
+    pub node_pk: String,
+    pub endpoint: String,
+    pub asn: u32,
+    pub prefix: u16,
+    pub home_exit: bool,
+    pub seen_at: u64,
+}
+
+impl RelayDescriptor {
+    fn canonical_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(160);
+        out.extend_from_slice(b"VB-HOME-EXIT-V1");
+        for field in [
+            self.node_id.as_str(),
+            self.node_pk.as_str(),
+            self.endpoint.as_str(),
+        ] {
+            out.extend_from_slice(&(field.len() as u16).to_be_bytes());
+            out.extend_from_slice(field.as_bytes());
+        }
+        out.extend_from_slice(&self.asn.to_be_bytes());
+        out.extend_from_slice(&self.prefix.to_be_bytes());
+        out.push(u8::from(self.home_exit));
+        out.extend_from_slice(&self.seen_at.to_be_bytes());
+        out
+    }
+
+    fn network_key(&self) -> (u32, u16) {
+        (self.asn, self.prefix)
+    }
+
+    pub fn same_network(&self, other: &RelayDescriptor) -> bool {
+        self.network_key() == other.network_key()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeExit {
+    pub descriptor: RelayDescriptor,
+    pub signature: String,
+}
+
+impl HomeExit {
+    pub fn sign(descriptor: RelayDescriptor, signing: &SigningKey) -> Self {
+        let sig = signing.sign(&descriptor.canonical_bytes());
+        Self {
+            descriptor,
+            signature: hex::encode(sig.to_bytes()),
+        }
+    }
+
+    pub fn verify(&self) -> bool {
+        let Ok(pk_bytes) = hex::decode(&self.descriptor.node_pk) else {
+            return false;
+        };
+        let Ok(pk): Result<[u8; 32], _> = pk_bytes.try_into() else {
+            return false;
+        };
+        let Ok(vk) = VerifyingKey::from_bytes(&pk) else {
+            return false;
+        };
+        let Ok(sig_bytes) = hex::decode(&self.signature) else {
+            return false;
+        };
+        let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.try_into() else {
+            return false;
+        };
+        vk.verify_strict(
+            &self.descriptor.canonical_bytes(),
+            &Signature::from_bytes(&sig_arr),
+        )
+        .is_ok()
+    }
+
+    pub fn is_fresh(&self, now: u64, max_age: u64) -> bool {
+        self.descriptor.seen_at <= now && now.saturating_sub(self.descriptor.seen_at) <= max_age
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanError {
+    NotEnoughCandidates { have: usize, need: usize },
+    DuplicateHop,
+    InsufficientDiversity { a: String, b: String },
+    NoVerifiedHomeExit,
+}
+
+impl std::fmt::Display for PlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PlanError::NotEnoughCandidates { have, need } => {
+                write!(f, "need {need} distinct relays, {have} available")
+            }
+            PlanError::DuplicateHop => f.write_str("a relay was selected twice"),
+            PlanError::InsufficientDiversity { a, b } => write!(
+                f,
+                "{a} and {b} share a network; the circuit is not split across operators"
+            ),
+            PlanError::NoVerifiedHomeExit => {
+                f.write_str("no home exit with a valid, fresh signature")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PlanError {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CircuitPlan {
+    pub guard: RelayDescriptor,
+    pub middle: RelayDescriptor,
+    pub home: RelayDescriptor,
+    pub hops: u8,
+    pub distinct_networks: usize,
+    pub epoch: u64,
+}
+
+impl CircuitPlan {
+    pub fn path_label(&self) -> String {
+        format!(
+            "phone → guard {} → middle {} → home {} → internet",
+            short(&self.guard.node_id),
+            short(&self.middle.node_id),
+            short(&self.home.node_id)
+        )
+    }
+}
+
+fn short(id: &str) -> &str {
+    if id.len() > 8 {
+        &id[..8]
+    } else {
+        id
+    }
+}
+
+fn epoch_rank(epoch: u64, node_id: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"VB-BOOMERANG-SELECT-V1");
+    h.update(epoch.to_be_bytes());
+    h.update(node_id.as_bytes());
+    h.finalize().into()
+}
+
+pub fn plan(
+    candidates: &[HomeExit],
+    plain_relays: &[RelayDescriptor],
+    epoch: u64,
+    now: u64,
+) -> Result<CircuitPlan, PlanError> {
+    let mut homes: Vec<&HomeExit> = candidates
+        .iter()
+        .filter(|h| {
+            h.descriptor.home_exit && h.verify() && h.is_fresh(now, DESCRIPTOR_MAX_AGE_SECS)
+        })
+        .collect();
+    if homes.is_empty() {
+        return Err(PlanError::NoVerifiedHomeExit);
+    }
+    homes.sort_by_key(|h| epoch_rank(epoch, &h.descriptor.node_id));
+
+    let mut relays: Vec<RelayDescriptor> = plain_relays
+        .iter()
+        .filter(|r| {
+            !r.home_exit
+                && r.seen_at <= now
+                && now.saturating_sub(r.seen_at) <= DESCRIPTOR_MAX_AGE_SECS
+        })
+        .cloned()
+        .collect();
+    relays.sort_by_key(|r| epoch_rank(epoch, &r.node_id));
+
+    let home = homes[0].descriptor.clone();
+    let mut chosen: Vec<RelayDescriptor> = Vec::with_capacity(2);
+
+    'outer: for candidate in relays.iter().chain(homes.iter().map(|h| &h.descriptor)) {
+        if candidate.node_id == home.node_id {
+            continue;
+        }
+        if chosen.iter().any(|c| c.node_id == candidate.node_id) {
+            continue;
+        }
+        if candidate.same_network(&home) {
+            continue;
+        }
+        if let Some(prev) = chosen.first() {
+            if prev.same_network(candidate) {
+                continue;
+            }
+        }
+        chosen.push(candidate.clone());
+        if chosen.len() == 2 {
+            break 'outer;
+        }
+    }
+
+    if chosen.len() < 2 {
+        let available = relays.len() + homes.len() - 1;
+        return Err(PlanError::NotEnoughCandidates {
+            have: available,
+            need: 3,
+        });
+    }
+
+    let guard = chosen[0].clone();
+    let middle = chosen[1].clone();
+    if guard.node_id == middle.node_id {
+        return Err(PlanError::DuplicateHop);
+    }
+    if !guard_ok(&guard, &middle, &home) {
+        return Err(PlanError::InsufficientDiversity {
+            a: guard.node_id.clone(),
+            b: middle.node_id.clone(),
+        });
+    }
+
+    Ok(CircuitPlan {
+        hops: 3,
+        distinct_networks: 1 + count_new_networks(&[&middle, &home]),
+        guard,
+        middle,
+        home,
+        epoch,
+    })
+}
+
+fn guard_ok(guard: &RelayDescriptor, middle: &RelayDescriptor, home: &RelayDescriptor) -> bool {
+    !guard.same_network(middle) && !guard.same_network(home) && !middle.same_network(home)
+}
+
+fn count_new_networks(others: &[&RelayDescriptor]) -> usize {
+    let mut count: usize = 0;
+    for (i, a) in others.iter().enumerate() {
+        if !others[..i].iter().any(|b| a.same_network(b)) {
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PeerHomeExit {
+    pub fingerprint: String,
+    pub endpoint: String,
+    pub seen_at: u64,
+}
+
+#[derive(Debug, Default)]
+struct Runtime {
+    peers: HashMap<String, PeerHomeExit>,
+    selected: Option<String>,
+    local_endpoint: Option<String>,
+    local_active: bool,
+    last_circuit: Option<LastCircuit>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LastCircuit {
+    pub route: Vec<String>,
+    pub policy: String,
+    pub recorded_unix: u64,
+}
+
+pub fn record_circuit(route: &[String], policy: &str) {
+    let mut rt = runtime().write().unwrap_or_else(|e| e.into_inner());
+    rt.last_circuit = Some(LastCircuit {
+        route: route.to_vec(),
+        policy: policy.to_string(),
+        recorded_unix: super::now_secs(),
+    });
+}
+
+pub fn last_circuit_hops() -> Option<u8> {
+    last_circuit_measurement().map(|(hops, _)| hops)
+}
+
+pub fn last_circuit_measurement() -> Option<(u8, u64)> {
+    let rt = runtime().read().unwrap_or_else(|e| e.into_inner());
+    rt.last_circuit
+        .as_ref()
+        .map(|c| (c.route.len().min(u8::MAX as usize) as u8, c.recorded_unix))
+}
+
+/// The full recorded route, its policy label and when it was recorded.
+///
+/// G13: the network-diversity witness needs the hop fingerprints themselves,
+/// not only the hop count, so it can look each hop's attested network up in the
+/// verified-peer registry instead of taking the count on trust.
+pub fn last_circuit() -> Option<(Vec<String>, String, u64)> {
+    let rt = runtime().read().unwrap_or_else(|e| e.into_inner());
+    rt.last_circuit
+        .as_ref()
+        .map(|c| (c.route.clone(), c.policy.clone(), c.recorded_unix))
+}
+
+fn runtime() -> &'static RwLock<Runtime> {
+    static RUNTIME: OnceLock<RwLock<Runtime>> = OnceLock::new();
+    RUNTIME.get_or_init(|| RwLock::new(Runtime::default()))
+}
+
+pub fn note_peer(fingerprint: &str, capabilities: u8, endpoint: &str) {
+    super::xray::note_verified_peer(fingerprint, capabilities, endpoint);
+    let mut rt = runtime().write().unwrap_or_else(|e| e.into_inner());
+    if capabilities & CAP_HOME_EXIT == 0 {
+        rt.peers.remove(fingerprint);
+        if rt.selected.as_deref() == Some(fingerprint) {
+            rt.selected = None;
+        }
+        return;
+    }
+    rt.peers.insert(
+        fingerprint.to_string(),
+        PeerHomeExit {
+            fingerprint: fingerprint.to_string(),
+            endpoint: endpoint.to_string(),
+            seen_at: super::now_secs(),
+        },
+    );
+}
+
+pub fn forget_peer(fingerprint: &str) {
+    super::xray::forget_verified_peer(fingerprint);
+    let mut rt = runtime().write().unwrap_or_else(|e| e.into_inner());
+    rt.peers.remove(fingerprint);
+    if rt.selected.as_deref() == Some(fingerprint) {
+        rt.selected = None;
+    }
+}
+
+pub fn candidates() -> Vec<PeerHomeExit> {
+    let rt = runtime().read().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<PeerHomeExit> = rt.peers.values().cloned().collect();
+    out.sort_by(|a, b| {
+        b.seen_at
+            .cmp(&a.seen_at)
+            .then(a.fingerprint.cmp(&b.fingerprint))
+    });
+    out
+}
+
+pub fn select(fingerprint: &str) -> Result<PeerHomeExit, String> {
+    let mut rt = runtime().write().unwrap_or_else(|e| e.into_inner());
+    let peer = rt.peers.get(fingerprint).cloned().ok_or_else(|| {
+        format!("{fingerprint} has not advertised a home exit; refusing to bind the exit path")
+    })?;
+    rt.selected = Some(fingerprint.to_string());
+    Ok(peer)
+}
+
+pub fn selected() -> Option<String> {
+    runtime()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .selected
+        .clone()
+}
+
+/// G13: the exit address of the peer the operator bound with [`select`].
+///
+/// The value is the host part of that peer's signed-descriptor endpoint — the
+/// address `select` accepted when the exit path was bound. `None` when nothing
+/// is selected or the peer no longer advertises `CAP_HOME_EXIT`, so the ledger
+/// withholds the row instead of guessing.
+pub fn selected_exit_ip() -> Option<String> {
+    peer_exit_ip(&selected()?)
+}
+
+/// G13: the advertised exit address of one peer, if it still advertises one.
+pub fn peer_exit_ip(fingerprint: &str) -> Option<String> {
+    let rt = runtime().read().unwrap_or_else(|e| e.into_inner());
+    let peer = rt.peers.get(fingerprint)?;
+    exit_host(&peer.endpoint)
+}
+
+fn exit_host(endpoint: &str) -> Option<String> {
+    let (host, _port) = endpoint.rsplit_once(':')?;
+    let host = host.trim_matches(['[', ']']);
+    host.parse::<std::net::IpAddr>()
+        .ok()
+        .map(|ip| ip.to_string())
+}
+
+pub fn clear_selection() -> Option<String> {
+    let mut rt = runtime().write().unwrap_or_else(|e| e.into_inner());
+    rt.selected.take()
+}
+
+pub fn set_local_advertisement(endpoint: &str, active: bool) {
+    let mut rt = runtime().write().unwrap_or_else(|e| e.into_inner());
+    rt.local_endpoint = Some(endpoint.to_string());
+    rt.local_active = active;
+}
+
+pub fn view(node_fingerprint: &str) -> serde_json::Value {
+    let rt = runtime().read().unwrap_or_else(|e| e.into_inner());
+    serde_json::json!({
+        "node_fingerprint": node_fingerprint,
+        "local": {
+            "advertises_home_exit": rt.local_active,
+            "endpoint": rt.local_endpoint,
+            "capability_bit": CAP_HOME_EXIT,
+        },
+        "selected": rt.selected,
+        "candidates": rt.peers.values().cloned().collect::<Vec<_>>(),
+        "planned_circuit": match &rt.last_circuit {
+            Some(c) => serde_json::json!({
+                "state": "live",
+                "hops": c.route.len(),
+                "route": c.route,
+                "policy": c.policy,
+                "recorded_unix": c.recorded_unix,
+            }),
+            None => serde_json::json!({
+                "state": "none",
+                "reason": "no SOCKS5 onion route assembled since daemon start",
+            }),
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relay(id: &str, asn: u32, prefix: u16, home: bool) -> RelayDescriptor {
+        RelayDescriptor {
+            node_id: id.to_string(),
+            node_pk: hex::encode([0u8; 32]),
+            endpoint: "198.51.100.1:2270".to_string(),
+            asn,
+            prefix,
+            home_exit: home,
+            seen_at: 1_000,
+        }
+    }
+
+    fn signed_home(desc: RelayDescriptor) -> HomeExit {
+        let sk = SigningKey::from_bytes(&[9u8; 32]);
+        let mut desc = desc;
+        desc.node_pk = hex::encode(sk.verifying_key().to_bytes());
+        HomeExit::sign(desc, &sk)
+    }
+
+    #[test]
+    fn plans_three_distinct_networks() {
+        let home = signed_home(relay("home-1", 64500, 0xC0A8, true));
+        let relays = vec![
+            relay("guard-1", 64501, 0x0A00, false),
+            relay("middle-1", 64502, 0x0B00, false),
+        ];
+        let plan = plan(&[home], &relays, 42, 1_100).expect("plan");
+        assert_eq!(plan.hops, 3);
+        assert_eq!(plan.distinct_networks, 3);
+        assert_ne!(plan.guard.node_id, plan.middle.node_id);
+        assert_ne!(plan.home.node_id, plan.guard.node_id);
+        assert!(plan.path_label().contains("→ internet"));
+    }
+
+    #[test]
+    fn refuses_when_every_relay_shares_the_home_network() {
+        let home = signed_home(relay("home-1", 64500, 0xC0A8, true));
+        let relays = vec![
+            relay("guard-1", 64500, 0xC0A8, false),
+            relay("middle-1", 64500, 0xC0A8, false),
+        ];
+        assert!(matches!(
+            plan(&[home], &relays, 1, 1_100),
+            Err(PlanError::NotEnoughCandidates { .. })
+        ));
+    }
+
+    #[test]
+    fn stale_descriptors_are_not_used() {
+        let mut home = signed_home(relay("home-1", 64500, 1, true));
+        let mut relays = vec![relay("guard-1", 64501, 2, false)];
+        home.descriptor.seen_at = 0;
+        relays[0].seen_at = 0;
+        let err = plan(&[home], &relays, 7, 10_000).unwrap_err();
+        assert_eq!(err, PlanError::NoVerifiedHomeExit);
+    }
+
+    #[test]
+    fn an_unsigned_home_exit_is_refused() {
+        let mut home = signed_home(relay("home-1", 64500, 1, true));
+        home.descriptor.endpoint = "203.0.113.9:1".into(); // tamper after signing
+        let relays = vec![relay("g", 2, 2, false), relay("m", 3, 3, false)];
+        assert_eq!(
+            plan(&[home], &relays, 1, 1_100).unwrap_err(),
+            PlanError::NoVerifiedHomeExit
+        );
+    }
+
+    #[test]
+    fn selection_is_stable_within_an_epoch_and_changes_across_epochs() {
+        let home = signed_home(relay("home-1", 64500, 0xC0A8, true));
+        let relays = vec![
+            relay("guard-a", 64501, 0x0A00, false),
+            relay("guard-b", 64502, 0x0B00, false),
+            relay("middle-a", 64503, 0x0C00, false),
+            relay("middle-b", 64504, 0x0D00, false),
+        ];
+        let a = plan(std::slice::from_ref(&home), &relays, 5, 1_100).unwrap();
+        let b = plan(std::slice::from_ref(&home), &relays, 5, 1_100).unwrap();
+        assert_eq!(a, b, "same epoch, same circuit");
+
+        let mut changed = false;
+        for epoch in 6..40 {
+            let p = plan(std::slice::from_ref(&home), &relays, epoch, 1_100).unwrap();
+            if p.guard.node_id != a.guard.node_id {
+                changed = true;
+                break;
+            }
+        }
+        assert!(changed, "selection rotates with the epoch");
+    }
+
+    #[test]
+    fn runtime_registry_only_accepts_advertised_home_exits() {
+        note_peer("fp-home", CAP_HOME_EXIT, "192.0.2.7:2270");
+        note_peer("fp-plain", 1, "192.0.2.8:2270");
+        let listed = candidates();
+        assert!(listed.iter().any(|c| c.fingerprint == "fp-home"));
+        assert!(!listed.iter().any(|c| c.fingerprint == "fp-plain"));
+        assert!(
+            select("fp-plain").is_err(),
+            "never advertised, never selected"
+        );
+        assert!(select("fp-home").is_ok());
+        assert_eq!(selected().as_deref(), Some("fp-home"));
+        note_peer("fp-home", 0, "192.0.2.7:2270");
+        assert_eq!(selected(), None);
+        assert!(candidates().is_empty());
+    }
+
+    #[test]
+    fn a_bound_exit_supplies_its_address_and_unbinding_clears_it() {
+        note_peer("fp-exit-g13", CAP_HOME_EXIT, "203.0.113.77:2270");
+        select("fp-exit-g13").expect("advertised home exit");
+        assert_eq!(selected_exit_ip().as_deref(), Some("203.0.113.77"));
+
+        note_peer("fp-exit-g13", 0, "203.0.113.77:2270");
+        assert_eq!(
+            peer_exit_ip("fp-exit-g13"),
+            None,
+            "a peer that stopped advertising claims nothing"
+        );
+        clear_selection();
+    }
+
+    #[test]
+    fn a_v6_exit_endpoint_reports_the_bare_address() {
+        note_peer("fp-exit-v6-g13", CAP_HOME_EXIT, "[2001:db8::7]:2270");
+        assert_eq!(
+            peer_exit_ip("fp-exit-v6-g13").as_deref(),
+            Some("2001:db8::7")
+        );
+        note_peer("fp-exit-v6-g13", 0, "[2001:db8::7]:2270");
+    }
+
+    #[test]
+    fn a_plain_relay_can_never_be_the_home_exit() {
+        let relays = vec![
+            relay("a", 1, 1, false),
+            relay("b", 2, 2, false),
+            relay("c", 3, 3, false),
+        ];
+        assert_eq!(
+            plan(&[], &relays, 1, 1_100).unwrap_err(),
+            PlanError::NoVerifiedHomeExit
+        );
+    }
+}

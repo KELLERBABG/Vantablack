@@ -1,0 +1,149 @@
+(*
+   Vantablack Multi-Hop Onion Circuit — Unlinkability & Relay Blindness
+   (ProVerif 2.05)
+
+   Models `src/socks.rs` (`wrap_onion` / 3-hop telescoping circuit) plus the
+   layer AEADs in `src/ghost/layers/`.
+
+   Three separate scenarios run in parallel, because they make different
+   assumptions and the previous single-scenario file conflated them:
+
+   A. `honest_circuit` — the **entry** relay is compromised (`k_r1` is published
+      on `c`), the middle relay and the exit are honest.
+        * `attacker(inner_msg)` — the compromised entry relay cannot open the
+          payload.
+        * `attacker(dest_exit)` — it cannot learn the final destination either:
+          that is two layers down, under `k_r2` and `k_exit`.
+        * `attacker(origin_id)` — the origin identity is not in the onion at
+          all. It is used only to derive an opaque reply tag
+          `h(origin_id, k_exit)`; the exit routes replies by tag and never sees
+          the identity.
+
+   B. `middle_compromised` — **both** `k_r1` and `k_r2` are published. This is
+      the explicit middle-relay compromise, kept separate from A so that A's
+      destination-secrecy query is not weakened by B's assumption.
+        * The honest loss is stated, not hidden: the middle relay learns the
+          next hop (`middle_linked_exit(hop_exit)` is reachable).
+        * `inner_msg`, `dest_exit` and `origin_id` are still secret: the exit
+          layer remains under `k_exit`, which neither compromised relay holds.
+
+   C. Wire-shape observational equivalence (`diff[wire_a, wire_b]`) lives in
+      `formal/ghost_circuit_equiv.pv`, because ProVerif 2.05 separates
+      biprocess equivalence from reachability/secrecy queries.
+
+   Positive witnesses. `query event(exit_matched_origin())`,
+   `query event(reply_tag_ready(...))` and `query event(middle_linked_exit(...))`
+   are reachability queries; ProVerif reports a reachable event as false. If any
+   of them prints true, that branch never executed and its secrecy results are
+   vacuous.
+
+   Not modelled: circuit construction, cell sizes and padding, timing, the
+   `RLY!` wire format, or a reduction for the AEAD. See formal/README.md.
+*)
+
+free c: channel.
+
+type key.
+
+fun senc(bitstring, key): bitstring.
+reduc forall m: bitstring, k: key; sdec(senc(m, k), k) = m.
+
+(* A one-way commitment; no inverse equation on purpose. *)
+fun h(bitstring, key): bitstring.
+
+free inner_msg: bitstring [private].
+free dest_exit: bitstring [private].
+free origin_id: bitstring [private].
+free origin_alt: bitstring [private].
+
+free hop_r1: bitstring.
+free hop_r2: bitstring.
+free hop_exit: bitstring.
+
+event entry_peeled().
+event middle_peeled().
+event exit_opened(bitstring).
+event exit_matched_origin().
+event reply_tag_ready(bitstring).
+event middle_linked_exit(bitstring).
+
+query attacker(inner_msg).
+query attacker(dest_exit).
+query attacker(origin_id).
+query attacker(origin_alt).
+
+(* Positive reachability witnesses. Expected: false (reachable). *)
+query event(exit_opened(dest_exit)).
+query event(exit_matched_origin()).
+query t: bitstring; event(reply_tag_ready(t)).
+query x: bitstring; event(middle_linked_exit(x)).
+
+(* ── A. Compromised entry relay, honest middle and exit ───────────────────── *)
+
+let honest_circuit =
+  new k_r1: key;
+  new k_r2: key;
+  new k_exit: key;
+  new reply: bitstring;
+
+  (* The entry relay is malicious: the adversary holds its layer key. *)
+  out(c, k_r1);
+
+  (* origin_id never travels; only this tag derived from it does. *)
+  let tag = h(origin_id, k_exit) in
+  let layer_exit = senc((dest_exit, inner_msg, tag, reply), k_exit) in
+  let layer_r2 = senc((hop_exit, layer_exit), k_r2) in
+  let layer_r1 = senc((hop_r2, layer_r2), k_r1) in
+  out(c, layer_r1);
+
+  (* Honest R1 peels the outer layer and forwards. *)
+  in(c, pkt1: bitstring);
+  let (=hop_r2, fwd2: bitstring) = sdec(pkt1, k_r1) in
+  event entry_peeled();
+  out(c, fwd2);
+
+  (* Honest R2 peels the middle layer and forwards. *)
+  in(c, pkt2: bitstring);
+  let (=hop_exit, fwd3: bitstring) = sdec(pkt2, k_r2) in
+  event middle_peeled();
+  out(c, fwd3);
+
+  (* Honest exit: learns the destination and the opaque reply tag, not origin. *)
+  in(c, pkt3: bitstring);
+  let (d: bitstring, payload: bitstring, tag_e: bitstring, r: bitstring) =
+    sdec(pkt3, k_exit) in
+  event exit_opened(d);
+  event reply_tag_ready(tag_e);
+  if tag_e = h(origin_id, k_exit) then
+  event exit_matched_origin().
+
+(* ── B. Both entry and middle compromised, exit still honest ──────────────── *)
+
+let middle_compromised =
+  new k_r1: key;
+  new k_r2: key;
+  new k_exit: key;
+  new reply: bitstring;
+
+  (* The explicit middle-relay compromise, and the entry relay as well. *)
+  out(c, k_r1);
+  out(c, k_r2);
+
+  let tag = h(origin_id, k_exit) in
+  let layer_exit = senc((dest_exit, inner_msg, tag, reply), k_exit) in
+  let layer_r2 = senc((hop_exit, layer_exit), k_r2) in
+  let layer_r1 = senc((hop_r2, layer_r2), k_r1) in
+  out(c, layer_r1);
+
+  in(c, pkt1: bitstring);
+  let (=hop_r2, fwd2: bitstring) = sdec(pkt1, k_r1) in
+  out(c, fwd2);
+
+  (* R2 is the adversary here: it sees the next hop and links itself to it.
+     That is a real, acknowledged loss — and it is the only one. *)
+  in(c, pkt2: bitstring);
+  let (=hop_exit, fwd3: bitstring) = sdec(pkt2, k_r2) in
+  event middle_linked_exit(hop_exit).
+
+process
+  ((!honest_circuit) | (!middle_compromised))

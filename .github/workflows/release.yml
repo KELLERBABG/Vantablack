@@ -1,0 +1,260 @@
+name: Release Build & Publish
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            binary_ext: .exe
+            archive_format: zip
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            binary_ext: ""
+            archive_format: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            binary_ext: ""
+            archive_format: tar.gz
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install desktop (GTK/WebKit) build libraries
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      # Default features build the desktop application (native window + tray).
+      - name: Build release binaries (desktop GUI)
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Stage desktop binary
+        shell: bash
+        run: |
+          mkdir -p desktop-bin
+          cp target/${{ matrix.target }}/release/ggn${{ matrix.binary_ext }} desktop-bin/
+
+      # Server operators still get a dependency-free binary: no GTK/WebKit, no
+      # display, HTTP control center only.
+      - name: Build release binaries (headless)
+        run: cargo build --release --no-default-features --target ${{ matrix.target }} --bin ggn
+
+      - name: Stage headless binary and restore desktop binary
+        shell: bash
+        run: |
+          mkdir -p headless
+          cp target/${{ matrix.target }}/release/ggn${{ matrix.binary_ext }} headless/ggn-headless${{ matrix.binary_ext }}
+          cp desktop-bin/ggn${{ matrix.binary_ext }} target/${{ matrix.target }}/release/ggn${{ matrix.binary_ext }}
+
+      # Windows users get a real application install, not just an archive: a
+      # per-user setup.exe with a Start Menu entry, an "Apps & Features" entry
+      # and an uninstaller. Installers are built by Inno Setup; the runner image
+      # usually has it, and Chocolatey is the fallback.
+      - name: Ensure Inno Setup
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $found = @(
+            (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source,
+            (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe')
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+          if ($found) {
+            Write-Host "Inno Setup already present: $($found[0])"
+          } else {
+            choco install innosetup --no-progress -y
+          }
+
+      - name: Build Windows installer
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: ./scripts/build_installer.ps1 -BinDir "target/${{ matrix.target }}/release" -SkipBuild
+
+      - name: Sign Windows artifacts (Authenticode / SignPath when configured)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        env:
+          WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CERT_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if ($env:WINDOWS_CERT_BASE64) {
+            [IO.File]::WriteAllBytes("cert.pfx", [Convert]::FromBase64String($env:WINDOWS_CERT_BASE64))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if ($signtool) {
+              & $signtool sign /fd SHA256 /f cert.pfx /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 "target/${{ matrix.target }}/release/ggn.exe" dist\ggn-*-windows-setup.exe
+            }
+            Remove-Item cert.pfx -Force -ErrorAction SilentlyContinue
+          } else {
+            Write-Host "WINDOWS_CERT_BASE64 secret not set; skipping Authenticode step."
+          }
+
+      - name: Package Windows artifacts
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          mkdir -p staging
+          cp target/${{ matrix.target }}/release/ggn.exe staging/
+          if [ -f wintun.dll ]; then cp wintun.dll staging/; fi
+          cp headless/ggn-headless.exe staging/
+          cp README.md staging/
+          cp LICENSE staging/ 2>/dev/null || true
+          cd staging
+          7z a ../ggn-${{ github.ref_name }}-${{ matrix.target }}.zip *
+          cd ..
+
+      - name: Package Unix artifacts (Linux / macOS)
+        if: matrix.os != 'windows-latest'
+        run: |
+          mkdir -p staging
+          cp target/${{ matrix.target }}/release/ggn staging/
+          cp headless/ggn-headless staging/
+          cp README.md staging/
+          cp LICENSE staging/ 2>/dev/null || true
+          tar -czvf ggn-${{ github.ref_name }}-${{ matrix.target }}.tar.gz -C staging .
+
+      - name: Build Debian (.deb) and RPM (.rpm) packages
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo install cargo-deb cargo-generate-rpm --locked
+          mkdir -p target/release
+          cp target/${{ matrix.target }}/release/ggn target/release/ggn
+          cargo deb --no-build
+          cp target/debian/*.deb ./
+          cargo generate-rpm
+          cp target/generate-rpm/*.rpm ./
+
+      - name: Build macOS Disk Image (.dmg) & Notarize (when configured)
+        if: matrix.os == 'macos-latest'
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          chmod +x packaging/macos/build_dmg.sh
+          ./packaging/macos/build_dmg.sh "$VERSION" "target/${{ matrix.target }}/release/ggn" "ggn-${GITHUB_REF_NAME}-${{ matrix.target }}.dmg"
+
+      - name: Upload artifact to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ggn-*.zip
+            ggn-*.tar.gz
+            ggn-*.dmg
+            dist/*.exe
+            *.deb
+            *.rpm
+          body_path: RELEASE_NOTES.md
+          generate_release_notes: false
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build-android-apk:
+    name: Build Android APK (arm64-v8a + armv7)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Set up Android SDK & NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r26b
+          add-to-path: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, armv7-linux-androideabi
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-apk
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk
+
+      - name: Build Rust Native JNI Libraries
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          mkdir -p android/app/src/main/jniLibs
+          cargo ndk -t arm64-v8a -t armeabi-v7a -o android/app/src/main/jniLibs build --release -p vantablack-android --no-default-features --features vpn --lib
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: "8.4"
+
+      - name: Build Android APK
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            KEYSTORE_FILE="${RUNNER_TEMP}/vantablack-release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > "$KEYSTORE_FILE"
+            export ANDROID_KEYSTORE_PATH="$KEYSTORE_FILE"
+          fi
+          gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Package Android APK
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          cp android/app/build/outputs/apk/release/app-release.apk "vantablack-${VERSION}-android.apk"
+
+      - name: Upload Android APK to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            vantablack-*-android.apk
+          body_path: RELEASE_NOTES.md
+          generate_release_notes: false
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
