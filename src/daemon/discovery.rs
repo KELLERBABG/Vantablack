@@ -787,6 +787,9 @@ pub(crate) async fn http_bootstrap(mesh_port: u16, node_fp: Option<&str>) -> Vec
         .unwrap_or(mesh_port);
     let base_url =
         std::env::var("GHOST_BOOTSTRAP_URL").unwrap_or_else(|_| DEFAULT_BOOTSTRAP_URL.to_string());
+    if base_url.trim().is_empty() {
+        return merged;
+    }
     if !bootstrap_url_allowed(&base_url) {
         tracing::warn!(
             endpoint = %bootstrap_endpoint_label(&base_url),
@@ -999,15 +1002,6 @@ mod tests {
 mod bootstrap_transport_tests {
     use super::*;
 
-    fn has_ipv4_literal(url: &str) -> bool {
-        let Some((_, rest)) = url.split_once("://") else {
-            return false;
-        };
-        let host = rest.split(['/', '?', ':']).next().unwrap_or("");
-        let parts: Vec<&str> = host.split('.').collect();
-        parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok())
-    }
-
     #[test]
     fn https_is_allowed_without_an_opt_in() {
         assert!(bootstrap_url_allowed_with(
@@ -1055,20 +1049,12 @@ mod bootstrap_transport_tests {
     }
 
     #[test]
-    fn the_default_tracker_is_https_and_names_no_ip() {
+    fn the_default_tracker_is_retired_and_disabled() {
         assert!(
-            DEFAULT_BOOTSTRAP_URL.starts_with("https://"),
-            "default tracker must use transport authentication: {DEFAULT_BOOTSTRAP_URL}"
+            DEFAULT_BOOTSTRAP_URL.is_empty(),
+            "default HTTP tracker should be retired in favor of VPS seeds: {DEFAULT_BOOTSTRAP_URL}"
         );
-        assert!(
-            !has_ipv4_literal(DEFAULT_BOOTSTRAP_URL),
-            "default tracker must be named, not a baked-in address: {DEFAULT_BOOTSTRAP_URL}"
-        );
-        assert!(
-            DEFAULT_BOOTSTRAP_URL.contains("port=55225"),
-            "discovery rewrites this substring to the advertised WAN port"
-        );
-        assert!(bootstrap_url_allowed(DEFAULT_BOOTSTRAP_URL));
+        assert!(!bootstrap_url_allowed(DEFAULT_BOOTSTRAP_URL));
     }
 
     #[test]

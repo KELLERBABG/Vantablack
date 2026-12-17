@@ -115,13 +115,12 @@ const GHOST_CENSUS_MAGIC: &[u8] = b"GHOST_CENSUS__";
 pub(crate) const GHOST_BYE_MAGIC: &[u8] = b"GHOST_BYE_____";
 const MAX_PEX_PEERS: usize = 32;
 
-const EMBEDDED_SEEDS: &[&str] = &[];
+const EMBEDDED_SEEDS: &[&str] = &["94.237.84.133:443", "83.136.248.61:443"];
 
-// Tracker used for first contact. It must be HTTPS: the peer list is fetched
-// before any node identity exists, so transport authentication is the only
-// protection on this hop (G20). Override with `GHOST_BOOTSTRAP_URL`, and allow
-// plain http for LAN/dev only with `GHOST_BOOTSTRAP_ALLOW_HTTP=1`.
-const DEFAULT_BOOTSTRAP_URL: &str = "https://red-star-512e.papababg02.workers.dev/peers?port=55225";
+// Optional HTTP bootstrap tracker (retired from default Cloudflare KV in favor of
+// direct UDP/443 VPS seeds above). When set via `GHOST_BOOTSTRAP_URL`, it must be
+// HTTPS (G20); allow plain http for LAN/dev only with `GHOST_BOOTSTRAP_ALLOW_HTTP=1`.
+const DEFAULT_BOOTSTRAP_URL: &str = "";
 
 #[cfg(feature = "webview")]
 #[derive(Clone)]
