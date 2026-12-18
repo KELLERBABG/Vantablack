@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.8.31] - 2026-12-18
+
+### B1/B4 Data-Plane Optimization, VPS Bootstrap & Winget Release Automation
+- **B1 & B4.1/B4.2 (`src/daemon/vpn_pumps.rs`, `src/daemon/ingress.rs`, `src/daemon/session_cache.rs`, `crates/vantablack-android`).**
+  Wired `SlabPool`/`FrameBuf` and Linux `UDP_SEGMENT` GSO (`GHOST_GSO=1`) into the TUN send path,
+  added thread-local `LocalSessionCache` with generation/table-ID invalidation, and split the
+  Android JNI `cdylib` into `crates/vantablack-android`.
+- **Direct VPS seed bootstrap (`src/main.rs`, `src/daemon/discovery.rs`).**
+  Retired the `red-star-512e` Cloudflare KV tracker from default builds and configured `EMBEDDED_SEEDS`
+  to bootstrap directly via the production VPS nodes over UDP/443.
+- **Verification & release pipeline (`.github/workflows/release.yml`, `docker/Dockerfile.wan`).**
+  Eliminated the remaining 22 `keller-verify` source-level `FAIL` findings in `vantablack`, fixed
+  `--no-default-features` and Docker `wan_mesh` builds, and added automated `winget-releaser`
+  publishing for `KellerSystems.Vantablack`.
+
 ## [3.8.30] - 2026-12-15
 
 ### Daemon modularization, Linux B1/B4 path & G13/C3 completion
