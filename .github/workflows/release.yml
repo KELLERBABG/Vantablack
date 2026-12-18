@@ -258,3 +258,27 @@ jobs:
           prerelease: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  winget:
+    name: Publish Winget Manifest
+    needs: [build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Winget token
+        env:
+          HAS_WINGET_TOKEN: ${{ secrets.WINGET_TOKEN != '' }}
+        run: |
+          if [ "$HAS_WINGET_TOKEN" != "true" ]; then
+            echo "WINGET_TOKEN secret is not set; skipping Winget submission."
+          fi
+
+      - name: Publish Winget package
+        if: env.HAS_WINGET_TOKEN == 'true'
+        env:
+          HAS_WINGET_TOKEN: ${{ secrets.WINGET_TOKEN != '' }}
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: KellerSystems.Vantablack
+          installers-regex: '^ggn-.*-windows-setup\.exe$'
+          token: ${{ secrets.WINGET_TOKEN }}
