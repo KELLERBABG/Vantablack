@@ -1,5 +1,5 @@
-# Vantablack v3.8.31 — B1/B4 Data-Plane, VPS Bootstrap & Automated Winget Releases
+# Vantablack v3.8.32 — Android IPv6 Stall Fix & 16× Batched TUN Uplink
 
-Vantablack **v3.8.31** wires `SlabPool`/`FrameBuf` and Linux `UDP_SEGMENT` GSO (`GHOST_GSO=1`) into the TUN send path, adds thread-local `LocalSessionCache`, splits the Android `cdylib` into `crates/vantablack-android`, retires the `red-star-512e` Cloudflare KV tracker in favor of direct VPS UDP/443 seeds, eliminates the remaining 22 `keller-verify` source-level `FAIL` findings in `vantablack`, and automates `KellerSystems.Vantablack` Winget manifest releases.
+Vantablack **v3.8.32** eliminates Android dual-stack IPv6 stalls by returning instant ICMPv6 Destination Unreachable replies for unroutable external IPv6 traffic (keeping `::/0` leak protection intact) and batches up to 16 Android TUN uplink packets per JNI call via `sendmmsg`.
 
 For full release notes and version-by-version changes, see the [**Detailed Update Logs**](https://vantablack.kellersystems.dev/docs#changelog).

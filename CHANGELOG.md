@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.8.32] - 2026-12-20
+
+### Android IPv6 Blackhole Fix & Batched TUN Uplink
+- **Instant IPv6-to-IPv4 fallback without leaks (`crates/vantablack-android/src/android_jni/pump.rs`).**
+  Kept `::/0` routed into `tun0` to prevent IPv6 leaks while replying to external IPv6 packets
+  with a valid ICMPv6 Destination Unreachable (Type 1, Code 1) directly into `tun0`, eliminating
+  Happy-Eyeballs connection stalls when exit hubs have no public IPv6 route. Overlay `fd00:66::/64`
+  packets continue to forward normally.
+- **Batched Android TUN uplink (`crates/vantablack-android/src/android_jni/{mod.rs,pump.rs,jni_exports.rs}`).**
+  Added non-blocking `AndroidTun::has_pending_read` (`poll(POLLIN, 0)`) and `pump_batch(core, 16)`
+  flushed via `sendmmsg` (`batch::send_many`) to cut per-packet JNI crossings and syscall overhead
+  on mobile uplinks.
+
 ## [3.8.31] - 2026-12-18
 
 ### B1/B4 Data-Plane Optimization, VPS Bootstrap & Winget Release Automation
