@@ -81,6 +81,7 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_init(
         ),
         pending_sock: Mutex::new(None),
         handover_validated: AtomicBool::new(false),
+        tcp_bridge: Mutex::new(None),
     });
     Box::into_raw(core) as jlong
 }
@@ -803,6 +804,43 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_destroy(
     if ptr != 0 {
         drop(unsafe { Box::from_raw(ptr as *mut AndroidCore) });
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_globalghost_net_GhostCore_startTcpFallback(
+    mut env: JNIEnv,
+    _class: JClass,
+    ptr: jlong,
+    tcp_fd: jint,
+    sni: JString,
+) -> jstring {
+    let empty = env
+        .new_string("")
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut());
+    let Some(core) = (unsafe { (ptr as *mut AndroidCore).as_mut() }) else {
+        return empty;
+    };
+    let sni_str: String = env.get_string(&sni).map(|s| s.into()).unwrap_or_default();
+    let Some(bridge) = tcp_fallback::TcpFrontBridge::start_from_protected_fd(tcp_fd, sni_str)
+    else {
+        return empty;
+    };
+    let addr = bridge.local_addr().to_string();
+    *core.tcp_bridge.lock() = Some(bridge);
+    env.new_string(addr).map(|s| s.into_raw()).unwrap_or(empty)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_globalghost_net_GhostCore_stopTcpFallback(
+    _env: JNIEnv,
+    _class: JClass,
+    ptr: jlong,
+) {
+    let Some(core) = (unsafe { (ptr as *mut AndroidCore).as_mut() }) else {
+        return;
+    };
+    core.tcp_bridge.lock().take();
 }
 
 static RENDEZVOUS_URL: Mutex<String> = Mutex::new(String::new());

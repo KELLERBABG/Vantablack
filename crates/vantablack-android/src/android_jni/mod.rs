@@ -290,6 +290,8 @@ pub struct AndroidCore {
     pub pending_sock: Mutex<Option<Arc<UdpSocket>>>,
     /// A5: set once the candidate delivered a frame before the commit.
     pub handover_validated: AtomicBool,
+    /// Optional TCP/443 REALITY front fallback bridge (used on UDP-blocked Wi-Fi).
+    pub(super) tcp_bridge: Mutex<Option<tcp_fallback::TcpFrontBridge>>,
 }
 
 impl AndroidCore {
@@ -351,6 +353,7 @@ static HANDOVER_COUNT: AtomicU64 = AtomicU64::new(0);
 mod handover;
 mod jni_exports;
 mod pump;
+mod tcp_fallback;
 
 pub use jni_exports::*;
 pub use pump::{drain_batch, drain_once, pump_once};

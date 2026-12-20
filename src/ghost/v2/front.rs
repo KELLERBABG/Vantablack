@@ -401,6 +401,15 @@ pub async fn dial(
     addr: SocketAddr,
     sni: &str,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let tcp = TcpStream::connect(addr).await?;
+    dial_stream(tcp, sni).await
+}
+
+pub async fn dial_stream(
+    tcp: TcpStream,
+    sni: &str,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let _ = tcp.set_nodelay(true);
     let provider = crypto_provider();
     let cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -409,8 +418,6 @@ pub async fn dial(
         .with_custom_certificate_verifier(Arc::new(AcceptAnyCertificate))
         .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
-    let tcp = TcpStream::connect(addr).await?;
-    let _ = tcp.set_nodelay(true);
     let name = rustls::pki_types::ServerName::try_from(sni.to_string())
         .map_err(|e| anyhow!("invalid SNI {sni}: {e}"))?;
     Ok(connector.connect(name, tcp).await?)

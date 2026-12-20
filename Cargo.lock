@@ -3930,7 +3930,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vantablack"
-version = "3.8.32"
+version = "3.8.33"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -3981,7 +3981,7 @@ dependencies = [
 
 [[package]]
 name = "vantablack-android"
-version = "3.8.32"
+version = "3.8.33"
 dependencies = [
  "hex",
  "jni",
@@ -3991,6 +3991,7 @@ dependencies = [
  "rand 0.8.6",
  "serde_json",
  "socket2 0.5.10",
+ "tokio",
  "vantablack",
  "x25519-dalek",
 ]

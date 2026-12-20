@@ -10,7 +10,7 @@ resolver = "2"
 
 [package]
 name = "vantablack"
-version = "3.8.32"
+version = "3.8.33"
 edition = "2021"
 description = "Post-quantum, cryptographically layered WAN mesh routing node."
 homepage = "https://vantablack.kellersystems.dev/"

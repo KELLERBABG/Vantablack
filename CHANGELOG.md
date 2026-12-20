@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.8.33] - 2026-12-20
+
+### REALITY TCP/443 Fallback, Android REKEY Fix & Hot-Path Log Throttle
+- **REALITY TCP/443 fallback in releases (`.github/workflows/release.yml`, `src/ghost/v2/front.rs`, `crates/vantablack-android/src/android_jni/tcp_fallback.rs`, `GhostCore.kt`).**
+  Enabled `reality-front` in desktop and headless Linux release builds, added `TCP_NODELAY` to
+  `front::dial_stream`, and added an Android loopback `TcpFrontBridge` (`startTcpFallback` /
+  `stopTcpFallback`) that wraps a `VpnService.protect()`-ed TCP/443 socket in TLS 1.3.
+- **Android `REKEY_MAGIC` & log throttle (`crates/vantablack-android/src/android_jni/pump.rs`).**
+  Matched `REKEY_MAGIC` and `REKEY_RESPONSE_MAGIC` in `receiver_open` and `handle_downlink` to
+  eliminate false `receiver_open decrypt failed (amt=1472)` errors every 30 s, and throttled the
+  hot-path `drain_once` `logcat` output from `c % 10 == 1` to `RX_LOG_EVERY` (`4096`).
+
 ## [3.8.32] - 2026-12-20
 
 ### Android IPv6 Blackhole Fix & Batched TUN Uplink

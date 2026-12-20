@@ -150,4 +150,14 @@ object GhostCore {
 
     /** Return JSON truth ledger from `v2::api::xray` for the active node. */
     external fun getXrayJson(ptr: Long): String
+
+    /**
+     * Wrap a VpnService.protect()-ed TCP/443 socket in a TLS 1.3 REALITY front
+     * bridge and return the local loopback UDP endpoint ("127.0.0.1:<port>"),
+     * or "" on failure. Used on UDP-blocked corporate/hotel Wi-Fi.
+     */
+    external fun startTcpFallback(ptr: Long, tcpFd: Int, sni: String): String
+
+    /** Stop the active TCP/443 REALITY front fallback bridge, if any. */
+    external fun stopTcpFallback(ptr: Long)
 }
