@@ -53,7 +53,7 @@ jobs:
 
       # Default features build the desktop application (native window + tray).
       - name: Build release binaries (desktop GUI)
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --features reality-front --target ${{ matrix.target }}
 
       - name: Stage desktop binary
         shell: bash
@@ -64,7 +64,7 @@ jobs:
       # Server operators still get a dependency-free binary: no GTK/WebKit, no
       # display, HTTP control center only.
       - name: Build release binaries (headless)
-        run: cargo build --release --no-default-features --target ${{ matrix.target }} --bin ggn
+        run: cargo build --release --no-default-features --features vpn,reality-front --target ${{ matrix.target }} --bin ggn
 
       - name: Stage headless binary and restore desktop binary
         shell: bash

@@ -386,6 +386,13 @@ fn receiver_open(
                                     } else if payload == GHOST_KA_MAGIC || payload == GHOST_KP_MAGIC
                                     {
                                         return Some(payload.to_vec());
+                                    } else if payload
+                                        .starts_with(vantablack_core::ghost::session::REKEY_MAGIC)
+                                        || payload.starts_with(
+                                            vantablack_core::ghost::session::REKEY_RESPONSE_MAGIC,
+                                        )
+                                    {
+                                        return Some(payload.to_vec());
                                     }
                                 }
                             }
@@ -1677,6 +1684,13 @@ fn handle_downlink(
                             return false;
                         }
                         if wire == GHOST_KA_MAGIC || wire == GHOST_KP_MAGIC {
+                            core.state.note_inbound();
+                            return false;
+                        }
+                        if wire.starts_with(vantablack_core::ghost::session::REKEY_MAGIC)
+                            || wire
+                                .starts_with(vantablack_core::ghost::session::REKEY_RESPONSE_MAGIC)
+                        {
                             core.state.note_inbound();
                             return false;
                         }

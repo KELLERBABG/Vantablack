@@ -410,6 +410,7 @@ pub async fn dial(
         .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
     let tcp = TcpStream::connect(addr).await?;
+    let _ = tcp.set_nodelay(true);
     let name = rustls::pki_types::ServerName::try_from(sni.to_string())
         .map_err(|e| anyhow!("invalid SNI {sni}: {e}"))?;
     Ok(connector.connect(name, tcp).await?)
