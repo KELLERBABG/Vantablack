@@ -1712,7 +1712,7 @@ fn handle_downlink(
                             if accepted {
                                 let c = core.rx_ctr.fetch_add(1, Ordering::Relaxed) + 1;
                                 core.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                                if c % 10 == 1 || c <= 5 {
+                                if (c as u64) % RX_LOG_EVERY == 1 || c <= 5 {
                                     alog!(
                                         "drain_once: ACCEPTED packet from hub (len={}, adv={})! total_rx={}",
                                         wire.len(),
