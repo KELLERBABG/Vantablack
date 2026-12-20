@@ -1,6 +1,6 @@
 use super::pump::{
     batch, control_frame, drain_batch, initiate_nonblocking_handshake, is_tunnel_healthy,
-    perform_handshake, perform_lan_discovery, pump_once, seal_hub_tunnel_frame,
+    perform_handshake, perform_lan_discovery, pump_batch, seal_hub_tunnel_frame,
     send_lan_sweep_nonblocking, GHOST_KA_MAGIC,
 };
 use super::*;
@@ -733,8 +733,7 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_pump(
     super::handover::configure_pump_thread();
     let started = std::time::Instant::now();
 
-    let mut buf = [0u8; 2048];
-    pump_once(core, &mut buf);
+    pump_batch(core, 16);
 
     // A5: a candidate that never proved itself must not linger. Kotlin polls
     // `handoverValidated` and rolls back, but the native side must also stop

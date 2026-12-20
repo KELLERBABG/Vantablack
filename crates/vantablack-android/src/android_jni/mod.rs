@@ -117,6 +117,27 @@ impl AndroidTun {
             }
         }
     }
+
+    /// Non-blocking readiness check so `pump_batch` can drain queued TUN packets without blocking.
+    #[cfg(target_os = "android")]
+    pub(super) fn has_pending_read(&self) -> bool {
+        let fd = self.fd.load(Ordering::Acquire);
+        if fd < 0 {
+            return false;
+        }
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        rc > 0 && (pfd.revents & libc::POLLIN) != 0
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub(super) fn has_pending_read(&self) -> bool {
+        false
+    }
 }
 
 impl TunDevice for AndroidTun {

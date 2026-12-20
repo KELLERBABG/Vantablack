@@ -1041,19 +1041,143 @@ pub(super) fn seal_hub_tunnel_frame(
     frame
 }
 
+/// Build an ICMPv6 Destination Unreachable (Type 1, Code 1 = Administratively Prohibited)
+/// reply so dual-stack Android apps fall back from IPv6 to IPv4 immediately instead of
+/// stalling on Happy-Eyeballs timeouts when the exit hub has no public IPv6 route.
+pub(super) fn icmpv6_unreachable_reply(req: &[u8]) -> Option<Vec<u8>> {
+    if req.len() < 40 || (req[0] >> 4) != 6 {
+        return None;
+    }
+    // Never send an ICMPv6 error in response to another ICMPv6 error (< 128).
+    if req[6] == 58 && req.len() >= 41 && req[40] < 128 {
+        return None;
+    }
+    let quoted_len = req.len().min(1232);
+    let icmp_len = 8 + quoted_len;
+    let mut out = Vec::with_capacity(40 + icmp_len);
+    out.extend_from_slice(&[0x60, 0x00, 0x00, 0x00]);
+    out.extend_from_slice(&(icmp_len as u16).to_be_bytes());
+    out.push(58); // Next Header: ICMPv6
+    out.push(64); // Hop Limit
+    out.extend_from_slice(&req[24..40]); // src = original dst
+    out.extend_from_slice(&req[8..24]); // dst = original src
+    out.extend_from_slice(&[1, 1, 0, 0, 0, 0, 0, 0]); // Type 1, Code 1, csum 0, unused 0
+    out.extend_from_slice(&req[..quoted_len]);
+
+    let mut sum: u32 = 0;
+    let mut add_bytes = |bytes: &[u8]| {
+        let mut i = 0;
+        while i + 1 < bytes.len() {
+            sum += u16::from_be_bytes([bytes[i], bytes[i + 1]]) as u32;
+            i += 2;
+        }
+        if i < bytes.len() {
+            sum += (bytes[i] as u32) << 8;
+        }
+    };
+    add_bytes(&out[8..40]); // src + dst
+    add_bytes(&(icmp_len as u32).to_be_bytes());
+    add_bytes(&[0, 0, 0, 58]);
+    add_bytes(&out[40..]);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    let csum = !(sum as u16);
+    out[42..44].copy_from_slice(&csum.to_be_bytes());
+    Some(out)
+}
+
+fn is_overlay_v6_dst(pkt: &[u8]) -> bool {
+    pkt.len() >= 40 && pkt[24] == 0xfd && pkt[25] == 0x00 && pkt[26] == 0x00 && pkt[27] == 0x66
+}
+
+fn send_batch_frames(sock: &UdpSocket, frames: &[(Vec<u8>, std::net::SocketAddr)]) {
+    if frames.is_empty() {
+        return;
+    }
+    if frames.len() == 1 {
+        let (ref frame, dst) = frames[0];
+        let _ = sock.send_to(frame, dst).or_else(|_| sock.send(frame));
+        return;
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = batch::send_many(sock, frames);
+    }
+    #[cfg(not(target_os = "android"))]
+    for (frame, dst) in frames {
+        let _ = sock.send_to(frame, dst).or_else(|_| sock.send(frame));
+    }
+}
+
+pub fn pump_batch(core: &mut AndroidCore, max: usize) {
+    let mut buf = [0u8; 2048];
+    let mut batch_out: Vec<(Vec<u8>, std::net::SocketAddr)> = Vec::with_capacity(max.min(16));
+    for i in 0..max.max(1) {
+        if i > 0 {
+            let ready = core
+                .tun
+                .as_ref()
+                .map(|t| t.has_pending_read())
+                .unwrap_or(false);
+            if !ready {
+                break;
+            }
+        }
+        if !pump_once_into(core, &mut buf, Some(&mut batch_out)) {
+            break;
+        }
+    }
+    if !batch_out.is_empty() {
+        if let Some(sock) = core.sock.as_ref() {
+            send_batch_frames(sock, &batch_out);
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub fn pump_once(core: &mut AndroidCore, buf: &mut [u8]) {
+    let _ = pump_once_into(core, buf, None);
+}
+
+fn pump_once_into(
+    core: &mut AndroidCore,
+    buf: &mut [u8],
+    mut out_batch: Option<&mut Vec<(Vec<u8>, std::net::SocketAddr)>>,
+) -> bool {
     let Some(tun) = core.tun.as_mut() else {
         std::thread::sleep(Duration::from_millis(50));
-        return;
+        return false;
     };
 
     let n = match TunDevice::read_packet(tun, buf) {
-        Ok(n) if n >= 20 && (buf[0] >> 4) == 4 => n,
-        _ => return,
+        Ok(n) if n >= 20 => n,
+        _ => return false,
     };
 
-    let ihl = ((buf[0] & 0x0F) as usize) * 4;
-    let is_udp_dns = buf[9] == 17
+    let ver = buf[0] >> 4;
+    if ver == 6 {
+        if n < 40 {
+            return true;
+        }
+        if !is_overlay_v6_dst(&buf[..n]) {
+            if let Some(reply) = icmpv6_unreachable_reply(&buf[..n]) {
+                let _ = tun.write_packet(&reply);
+                core.rx_ctr.fetch_add(1, Ordering::Relaxed);
+            }
+            return true;
+        }
+    } else if ver != 4 {
+        return true;
+    }
+
+    let ihl = if ver == 4 {
+        ((buf[0] & 0x0F) as usize) * 4
+    } else {
+        40
+    };
+    let is_udp_dns = ver == 4
+        && buf[9] == 17
         && ihl >= 20
         && n > ihl + 8
         && u16::from_be_bytes([buf[ihl + 2], buf[ihl + 3]]) == 53;
@@ -1076,7 +1200,7 @@ pub fn pump_once(core: &mut AndroidCore, buf: &mut [u8]) {
                             let _ = t.write_packet(&reply_pkt);
                         }
                         core.rx_ctr.fetch_add(1, Ordering::Relaxed);
-                        return;
+                        return true;
                     }
                 }
             }
@@ -1108,15 +1232,15 @@ pub fn pump_once(core: &mut AndroidCore, buf: &mut [u8]) {
                     }
                 }
             }
-            return;
+            return true;
         }
     }
 
     let (Some(sock), Some(hub)) = (core.sock.as_ref(), core.hub_addr) else {
-        return;
+        return false;
     };
     let Some(session_key) = *core.session_key.lock() else {
-        return;
+        return false;
     };
     let session_hash = *core.session_hash.lock();
 
@@ -1131,7 +1255,7 @@ pub fn pump_once(core: &mut AndroidCore, buf: &mut [u8]) {
             let _ = t.write_packet(&reply);
         }
         core.rx_ctr.fetch_add(1, Ordering::Relaxed);
-        return;
+        return true;
     }
 
     if let Some(wire) = seal_from_tun(&core.state, &buf[..n]) {
@@ -1235,16 +1359,21 @@ pub fn pump_once(core: &mut AndroidCore, buf: &mut [u8]) {
                     core.tx_ctr.fetch_add(1, Ordering::Relaxed);
                     core.tx_bytes
                         .fetch_add(frame.len() as u64, Ordering::Relaxed);
-                    let _ = sock
-                        .send_to(&frame, std::net::SocketAddr::V4(first_v4))
-                        .or_else(|_| sock.send(&frame));
-                    return;
+                    let dst = std::net::SocketAddr::V4(first_v4);
+                    if let Some(batch) = out_batch.as_deref_mut() {
+                        batch.push((frame, dst));
+                    } else {
+                        let _ = sock.send_to(&frame, dst).or_else(|_| sock.send(&frame));
+                    }
+                    return true;
                 }
             }
         }
 
         let frame = seal_hub_tunnel_frame(core, session_key, session_hash, &wire);
-        if let Err(e) = sock.send_to(&frame, hub).or_else(|_| sock.send(&frame)) {
+        if let Some(batch) = out_batch {
+            batch.push((frame, hub));
+        } else if let Err(e) = sock.send_to(&frame, hub).or_else(|_| sock.send(&frame)) {
             // A WLAN ⇄ 5G switch or a restarted exit hub invalidates the
             // socket's local route. Waiting for the 30 s silence watchdog
             // would strand the user on a dead tunnel; re-handshake now so the
@@ -1260,6 +1389,7 @@ pub fn pump_once(core: &mut AndroidCore, buf: &mut [u8]) {
             }
         }
     }
+    true
 }
 
 pub(super) fn is_tunnel_healthy(core: &AndroidCore) -> bool {
