@@ -1009,6 +1009,110 @@ class MainActivity : Activity() {
         }
         root.addView(cardSplitTunnel)
 
+        // ── REALITY TCP/443 Fallback Card ──
+        val cardRealityFallback = createCoalCard().apply {
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            lateinit var txtRealitySub: TextView
+            fun realityStatus(): String {
+                val token = prefs.getString("reality_token", "")?.trim().orEmpty()
+                val explicitSni = prefs.getString("reality_sni", "")?.trim().orEmpty()
+                val origin = prefs.getString("reality_origin", "www.cloudflare.com")?.trim().orEmpty()
+                    .ifEmpty { "www.cloudflare.com" }
+                return when {
+                    explicitSni.isNotEmpty() -> "Configured (custom SNI, applies on reconnect)"
+                    token.isNotEmpty() -> "Configured for $origin (applies on reconnect)"
+                    else -> "Not configured (tap Edit to enable TCP/443 fallback)"
+                }
+            }
+            val col = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                addView(TextView(context).apply {
+                    text = "REALITY TCP/443 Fallback"
+                    textSize = 16f
+                    setTypeface(Typeface.DEFAULT_BOLD)
+                    setTextColor(Color.parseColor("#F4F1EA"))
+                })
+                txtRealitySub = TextView(context).apply {
+                    text = realityStatus()
+                    textSize = 12.5f
+                    setTextColor(Color.parseColor("#B0B5BC"))
+                    setPadding(0, dp(3), 0, 0)
+                }
+                addView(txtRealitySub)
+            }
+            val btnEdit = TextView(context).apply {
+                text = "Edit"
+                textSize = 13f
+                setTypeface(Typeface.DEFAULT_BOLD)
+                setTextColor(Color.parseColor("#F4F1EA"))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#18FFFFFF"))
+                    cornerRadius = dp(999).toFloat()
+                }
+                setPadding(dp(16), dp(9), dp(16), dp(9))
+            }
+            row.addView(col)
+            row.addView(btnEdit)
+            setOnClickListener {
+                val box = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(20), dp(8), dp(20), 0)
+                }
+                val tokenInput = EditText(context).apply {
+                    hint = "GHOST_REALITY_TOKEN"
+                    setSingleLine(true)
+                    setText(prefs.getString("reality_token", "") ?: "")
+                }
+                val originInput = EditText(context).apply {
+                    hint = "www.cloudflare.com"
+                    setSingleLine(true)
+                    setText(prefs.getString("reality_origin", "www.cloudflare.com") ?: "www.cloudflare.com")
+                }
+                box.addView(TextView(context).apply {
+                    text = "SNI admission token"
+                    textSize = 12f
+                    setTextColor(Color.parseColor("#B0B5BC"))
+                })
+                box.addView(tokenInput)
+                box.addView(TextView(context).apply {
+                    text = "Borrowed origin"
+                    textSize = 12f
+                    setTextColor(Color.parseColor("#B0B5BC"))
+                    setPadding(0, dp(10), 0, 0)
+                })
+                box.addView(originInput)
+                android.app.AlertDialog.Builder(context)
+                    .setTitle("REALITY TCP/443 Fallback")
+                    .setMessage("Used automatically when UDP/443 is blocked (e.g., corporate Wi-Fi).")
+                    .setView(box)
+                    .setPositiveButton("Save") { _, _ ->
+                        val tok = tokenInput.text.toString().trim()
+                        val org = originInput.text.toString().trim().ifEmpty { "www.cloudflare.com" }
+                        prefs.edit()
+                            .putString("reality_token", tok)
+                            .putString("reality_origin", org)
+                            .remove("reality_sni")
+                            .apply()
+                        txtRealitySub.text = realityStatus()
+                    }
+                    .setNeutralButton("Clear") { _, _ ->
+                        prefs.edit()
+                            .remove("reality_token")
+                            .remove("reality_sni")
+                            .apply()
+                        txtRealitySub.text = realityStatus()
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+            addView(row)
+        }
+        root.addView(cardRealityFallback)
+
         // ── X-Ray Privacy Check Card ──
         val cardXray = createCoalCard().apply {
             lateinit var txtXrayHeadline: TextView

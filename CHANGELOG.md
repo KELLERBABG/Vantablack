@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.8.35] - 2026-12-21
+
+### Android REALITY TCP/443 Settings Card
+- **In-app REALITY fallback configuration (`android/app/src/main/kotlin/dev/globalghost/net/MainActivity.kt`).**
+  Added a **REALITY TCP/443 Fallback** card beside Split Tunnel so users can enter or clear
+  `reality_token` and `reality_origin` (default `www.cloudflare.com`) directly on the phone without
+  needing ADB.
+
 ## [3.8.34] - 2026-12-21
 
 ### Android TCP/443 REALITY Fallback Wiring
