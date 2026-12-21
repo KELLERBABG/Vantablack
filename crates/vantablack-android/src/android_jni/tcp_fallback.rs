@@ -12,11 +12,12 @@
 use std::net::SocketAddr;
 use std::os::unix::io::FromRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use vantablack_core::ghost::v2::{front, ws};
 
-pub(super) struct TcpFrontBridge {
+pub(crate) struct TcpFrontBridge {
     local_addr: SocketAddr,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
@@ -41,12 +42,18 @@ impl TcpFrontBridge {
         self.local_addr
     }
 
-    pub(super) fn start_from_protected_fd(tcp_fd: i32, sni: String) -> Option<Self> {
-        if tcp_fd < 0 || sni.trim().is_empty() {
-            return None;
+    pub(super) fn start_from_protected_fd(tcp_fd: i32, sni: String) -> Result<Self, String> {
+        if tcp_fd < 0 {
+            return Err("invalid tcp fd".to_string());
         }
-        let local_udp = std::net::UdpSocket::bind("127.0.0.1:0").ok()?;
-        let local_addr = local_udp.local_addr().ok()?;
+        if sni.trim().is_empty() {
+            return Err("empty sni".to_string());
+        }
+        let local_udp =
+            std::net::UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("udp bind: {e}"))?;
+        let local_addr = local_udp
+            .local_addr()
+            .map_err(|e| format!("udp local_addr: {e}"))?;
         let _ = local_udp.set_nonblocking(true);
 
         // Safety: Kotlin hands us a protected TCP socket fd whose lifetime is
@@ -57,36 +64,55 @@ impl TcpFrontBridge {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
         let join = std::thread::Builder::new()
             .name("ggn-tcp-front".to_string())
             .spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_io()
                     .enable_time()
                     .build()
-                else {
-                    return;
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("tokio rt: {e}")));
+                        return;
+                    }
                 };
                 rt.block_on(async move {
-                    let Ok(tokio_tcp) = tokio::net::TcpStream::from_std(std_tcp) else {
-                        return;
+                    let tokio_tcp = match tokio::net::TcpStream::from_std(std_tcp) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(format!("tcp from_std: {e}")));
+                            return;
+                        }
                     };
-                    let Ok(udp) = tokio::net::UdpSocket::from_std(local_udp) else {
-                        return;
+                    let udp = match tokio::net::UdpSocket::from_std(local_udp) {
+                        Ok(u) => u,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(format!("udp from_std: {e}")));
+                            return;
+                        }
                     };
                     let mut peer_udp: Option<SocketAddr> = None;
                     let mut buf = vec![0u8; front::FRONT_FRAME_MAX.min(4096)];
                     let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
 
                     if let Some((token, host)) = parse_ws_target(&sni) {
-                        let Ok(mut tls) = front::dial_stream(tokio_tcp, &host).await else {
-                            return;
+                        let mut tls = match front::dial_stream(tokio_tcp, &host).await {
+                            Ok(s) => s,
+                            Err(e) => {
+                                let _ = ready_tx.send(Err(format!("tls dial: {e}")));
+                                return;
+                            }
                         };
                         let path = format!("/ws?token={token}");
-                        if ws::client_upgrade(&mut tls, &host, &path).await.is_err() {
+                        if let Err(e) = ws::client_upgrade(&mut tls, &host, &path).await {
+                            let _ = ready_tx.send(Err(format!("ws upgrade: {e}")));
                             return;
                         }
+                        let _ = ready_tx.send(Ok(()));
                         let (mut rd, mut wr) = tokio::io::split(tls);
                         while !stop_flag.load(Ordering::Relaxed) {
                             tokio::select! {
@@ -118,9 +144,14 @@ impl TcpFrontBridge {
                         return;
                     }
 
-                    let Ok(tls) = front::dial_stream(tokio_tcp, &sni).await else {
-                        return;
+                    let tls = match front::dial_stream(tokio_tcp, &sni).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(format!("tls dial: {e}")));
+                            return;
+                        }
                     };
+                    let _ = ready_tx.send(Ok(()));
                     let (mut rd, mut wr) = tokio::io::split(tls);
                     while !stop_flag.load(Ordering::Relaxed) {
                         tokio::select! {
@@ -151,13 +182,24 @@ impl TcpFrontBridge {
                     }
                 });
             })
-            .ok()?;
+            .map_err(|e| format!("spawn thread: {e}"))?;
 
-        Some(Self {
-            local_addr,
-            stop,
-            join: Some(join),
-        })
+        match ready_rx.recv_timeout(std::time::Duration::from_secs(8)) {
+            Ok(Ok(())) => Ok(Self {
+                local_addr,
+                stop,
+                join: Some(join),
+            }),
+            Ok(Err(err)) => {
+                stop.store(true, Ordering::Relaxed);
+                let _ = join.join();
+                Err(err)
+            }
+            Err(_) => {
+                stop.store(true, Ordering::Relaxed);
+                Err("handshake timeout (8s)".to_string())
+            }
+        }
     }
 
     pub(super) fn stop(&mut self) {

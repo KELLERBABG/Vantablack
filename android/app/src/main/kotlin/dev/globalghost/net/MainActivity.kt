@@ -61,6 +61,7 @@ class MainActivity : Activity() {
     private lateinit var txtUpSpeed: TextView
     private lateinit var txtUpTotal: TextView
     private lateinit var txtConnPath: TextView
+    private lateinit var txtRealitySub: TextView
     private lateinit var txtDnsServer: TextView
     private lateinit var txtHandovers: TextView
     private lateinit var txtFingerprint: TextView
@@ -1010,22 +1011,23 @@ class MainActivity : Activity() {
         root.addView(cardSplitTunnel)
 
         // ── REALITY TCP/443 Fallback Card ──
+        fun realityStatus(): String {
+            val live = GhostVpnService.tcpFallbackStatus
+            if (live.isNotEmpty()) return live
+            val token = prefs.getString("reality_token", "")?.trim().orEmpty()
+            val explicitSni = prefs.getString("reality_sni", "")?.trim().orEmpty()
+            val origin = prefs.getString("reality_origin", "www.cloudflare.com")?.trim().orEmpty()
+                .ifEmpty { "www.cloudflare.com" }
+            return when {
+                explicitSni.isNotEmpty() -> "Configured (custom SNI, applies on reconnect)"
+                token.isNotEmpty() -> "Configured for $origin (applies on reconnect)"
+                else -> "Not configured (tap Edit to enable TCP/443 fallback)"
+            }
+        }
         val cardRealityFallback = createCoalCard().apply {
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-            }
-            lateinit var txtRealitySub: TextView
-            fun realityStatus(): String {
-                val token = prefs.getString("reality_token", "")?.trim().orEmpty()
-                val explicitSni = prefs.getString("reality_sni", "")?.trim().orEmpty()
-                val origin = prefs.getString("reality_origin", "www.cloudflare.com")?.trim().orEmpty()
-                    .ifEmpty { "www.cloudflare.com" }
-                return when {
-                    explicitSni.isNotEmpty() -> "Configured (custom SNI, applies on reconnect)"
-                    token.isNotEmpty() -> "Configured for $origin (applies on reconnect)"
-                    else -> "Not configured (tap Edit to enable TCP/443 fallback)"
-                }
             }
             val col = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
@@ -1708,6 +1710,10 @@ class MainActivity : Activity() {
 
             txtDnsServer.text = GhostVpnService.activeDnsDisplay
             txtHandovers.text = GhostVpnService.getHandoverCount().toString()
+            val fbStatus = GhostVpnService.tcpFallbackStatus
+            if (fbStatus.isNotEmpty()) {
+                txtRealitySub.text = fbStatus
+            }
 
             val stats = GhostVpnService.getStats()
             val rxPkts = if (stats.isNotEmpty()) stats[0] else 0L

@@ -596,6 +596,7 @@ class GhostVpnService : VpnService() {
         }
         tcpFallbackActive = false
         tcpFallbackAttempts = 0
+        tcpFallbackStatus = ""
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -618,27 +619,44 @@ class GhostVpnService : VpnService() {
         return "$token.$origin"
     }
 
+    private fun cleanHost(raw: String): String {
+        return raw.trim()
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .removePrefix("wss://")
+            .removePrefix("ws://")
+            .substringBefore("/")
+            .substringBefore(":")
+            .trim()
+    }
+
     private fun tryStartTcpFallback(p: Long, hubHost: String, sni: String): Boolean {
+        val host = cleanHost(hubHost)
+        val mode = if (sni.startsWith("ws:")) "WSS" else "REALITY"
+        tcpFallbackStatus = "Connecting $mode $host:443…"
         var sock: Socket? = null
         return try {
             val tcp = Socket()
             sock = tcp
             tcp.tcpNoDelay = true
             protect(tcp)
-            tcp.connect(InetSocketAddress(hubHost, 443), 5000)
+            tcp.connect(InetSocketAddress(host, 443), 5000)
             val fd = ParcelFileDescriptor.fromSocket(tcp).detachFd()
             sock = null
             val bridgeAddr = GhostCore.startTcpFallback(p, fd, sni)
-            if (bridgeAddr.isNotEmpty()) {
+            if (bridgeAddr.isNotEmpty() && !bridgeAddr.startsWith("ERR:")) {
                 tcpFallbackActive = true
+                tcpFallbackStatus = "$mode active → $host:443"
                 GhostCore.connectPeer(p, bridgeAddr)
-                android.util.Log.i("Vantablack", "TCP/443 REALITY fallback active -> $hubHost:443 via $bridgeAddr")
+                android.util.Log.i("Vantablack", "TCP/443 $mode fallback active -> $host:443 via $bridgeAddr")
                 true
             } else {
+                tcpFallbackStatus = "$mode failed ($host): ${bridgeAddr.ifEmpty { "no response" }}"
                 false
             }
         } catch (t: Throwable) {
-            android.util.Log.w("Vantablack", "TCP/443 REALITY fallback to $hubHost:443 failed: ${t.message}")
+            tcpFallbackStatus = "$mode connect err ($host): ${t.message ?: t.javaClass.simpleName}"
+            android.util.Log.w("Vantablack", "TCP/443 $mode fallback to $host:443 failed: ${t.message}")
             try { sock?.close() } catch (_: Throwable) {}
             false
         }
@@ -652,6 +670,7 @@ class GhostVpnService : VpnService() {
 
     companion object {
         @Volatile private var appContext: Context? = null
+        @Volatile var tcpFallbackStatus: String = ""
         const val ACTION_START = "dev.globalghost.net.START"
         const val ACTION_STOP = "dev.globalghost.net.STOP"
         const val EXTRA_HUB_FP = "hub_fp"

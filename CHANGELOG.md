@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.8.37] - 2026-12-21
+
+### Synchronous WSS Handshake Status & Live Fallback Diagnostics
+- **Synchronous `TcpFrontBridge` startup (`crates/vantablack-android/src/android_jni/{tcp_fallback.rs,jni_exports.rs}`).**
+  Waits for the TLS 1.3 + RFC 6455 WebSocket upgrade before reporting the bridge active, returns
+  exact `"ERR:<reason>"` strings on failure, and fixes the `private_interfaces` warning on
+  `TcpFrontBridge`.
+- **Live status on the Home screen (`GhostVpnService.kt`, `MainActivity.kt`).**
+  Sanitizes `reality_origin` hostnames and shows live fallback state/error directly inside the
+  **REALITY TCP/443 Fallback** card.
+
 ## [3.8.36] - 2026-12-21
 
 ### Cloudflare-Fronted WSS Carrier (`edge.kellersystems.dev`)

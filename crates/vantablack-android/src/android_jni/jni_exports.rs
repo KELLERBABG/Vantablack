@@ -822,9 +822,12 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_startTcpFallback(
         return empty;
     };
     let sni_str: String = env.get_string(&sni).map(|s| s.into()).unwrap_or_default();
-    let Some(bridge) = tcp_fallback::TcpFrontBridge::start_from_protected_fd(tcp_fd, sni_str)
-    else {
-        return empty;
+    let bridge = match tcp_fallback::TcpFrontBridge::start_from_protected_fd(tcp_fd, sni_str) {
+        Ok(b) => b,
+        Err(err) => {
+            let msg = format!("ERR:{err}");
+            return env.new_string(msg).map(|s| s.into_raw()).unwrap_or(empty);
+        }
     };
     let addr = bridge.local_addr().to_string();
     *core.tcp_bridge.lock() = Some(bridge);
