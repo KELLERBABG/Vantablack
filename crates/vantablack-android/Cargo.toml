@@ -1,6 +1,6 @@
 [package]
 name = "vantablack-android"
-version = "3.8.35"
+version = "3.8.36"
 edition = "2021"
 description = "Android JNI cdylib surface for the Vantablack protocol core."
 license = "MIT"

@@ -346,23 +346,36 @@ class GhostVpnService : VpnService() {
                                 }
                             }
                             if (!tcpFallbackActive && tick >= 1 && tcpFallbackAttempts < 3) {
+                                val prefs = getSharedPreferences("vantablack_prefs", MODE_PRIVATE)
+                                val token = prefs.getString("reality_token", "")?.trim().orEmpty()
+                                val origin = prefs.getString("reality_origin", "www.cloudflare.com")?.trim().orEmpty()
+                                    .ifEmpty { "www.cloudflare.com" }
                                 val sni = configuredRealitySni()
                                 if (sni.isNotEmpty()) {
-                                    val candidates = LinkedHashSet<String>()
-                                    (hubAddr as? InetSocketAddress)?.let { h ->
-                                        val host = h.address?.hostAddress ?: h.hostName
-                                        if (host.isNotEmpty()) candidates.add(host)
-                                    }
-                                    for (peer in peers) {
-                                        val host = peer.substringBeforeLast(':').trim()
-                                        if (host.isNotEmpty()) candidates.add(host)
-                                    }
-                                    candidates.add("94.237.84.133")
-                                    candidates.add("83.136.248.61")
                                     tcpFallbackAttempts++
-                                    for (host in candidates) {
-                                        if (!running) break
-                                        if (tryStartTcpFallback(ptr, host, sni)) break
+                                    // If a custom Cloudflare-fronted hostname (e.g. edge.kellersystems.dev)
+                                    // is configured, dial it directly over WSS on TCP/443 first so blocked
+                                    // VPS IP subnets are bypassed via Cloudflare's edge.
+                                    var connected = false
+                                    if (token.isNotEmpty() && !origin.equals("www.cloudflare.com", ignoreCase = true)) {
+                                        connected = tryStartTcpFallback(ptr, origin, "ws:$token@$origin")
+                                    }
+                                    if (!connected) {
+                                        val candidates = LinkedHashSet<String>()
+                                        (hubAddr as? InetSocketAddress)?.let { h ->
+                                            val host = h.address?.hostAddress ?: h.hostName
+                                            if (host.isNotEmpty()) candidates.add(host)
+                                        }
+                                        for (peer in peers) {
+                                            val host = peer.substringBeforeLast(':').trim()
+                                            if (host.isNotEmpty()) candidates.add(host)
+                                        }
+                                        candidates.add("94.237.84.133")
+                                        candidates.add("83.136.248.61")
+                                        for (host in candidates) {
+                                            if (!running) break
+                                            if (tryStartTcpFallback(ptr, host, sni)) break
+                                        }
                                     }
                                 }
                             }

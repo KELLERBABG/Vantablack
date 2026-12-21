@@ -47,6 +47,8 @@ pub mod racs;
 pub mod reality;
 pub mod regime;
 pub mod vbdns;
+#[cfg(feature = "reality-front")]
+pub mod ws;
 pub mod xray;
 
 pub fn now_secs() -> u64 {

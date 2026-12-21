@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.8.36] - 2026-12-21
+
+### Cloudflare-Fronted WSS Carrier (`edge.kellersystems.dev`)
+- **Zero-dependency RFC 6455 WebSocket carrier (`src/ghost/v2/ws.rs`, `src/daemon/reality_front.rs`).**
+  Adds `GHOST_WS_FRONT=1` / `GHOST_WS_FRONT_LISTEN` (default `0.0.0.0:8443`) / `GHOST_WS_PATH`
+  (default `/ws`) reusing `GHOST_REALITY_TOKEN` and the existing `reality_front` ingress maps so
+  Cloudflare-proxied domains (`edge.kellersystems.dev` → origin port `8443`) can carry end-to-end
+  encrypted GTF frames over standard `WSS` (`TCP/443`).
+- **Android WSS fallback (`crates/vantablack-android/src/android_jni/tcp_fallback.rs`, `GhostVpnService.kt`).**
+  When a custom `reality_origin` hostname (other than `www.cloudflare.com`) is set, dials
+  `<origin>:443` directly over TLS + WebSocket (`ws:<token>@<origin>`) before falling back to
+  raw VPS IPs, bypassing subnet-level IP blocks.
+
 ## [3.8.35] - 2026-12-21
 
 ### Android REALITY TCP/443 Settings Card

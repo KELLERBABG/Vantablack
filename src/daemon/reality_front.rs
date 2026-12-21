@@ -67,6 +67,7 @@ use vantablack::ghost::v2::front::{
     self as front, Admission, Admitted, FrontConfig, FrontListener,
 };
 use vantablack::ghost::v2::reality::{BorrowedOrigin, RealityKnock};
+use vantablack::ghost::v2::ws;
 
 type Inbound = (Vec<u8>, SocketAddr);
 
@@ -224,6 +225,7 @@ pub(crate) fn knock_only() -> bool {
 }
 
 pub(crate) fn spawn() -> Option<tokio::task::JoinHandle<()>> {
+    spawn_ws();
     if !enabled() {
         return None;
     }
@@ -381,6 +383,123 @@ async fn carry<S>(
             Ok(None) => break,
             Err(e) => {
                 tracing::debug!(peer = %key, error = %e, "REALITY front: read failed");
+                break;
+            }
+        }
+    }
+
+    paths().remove(&key);
+    sessions().retain(|_, addr| *addr != key);
+    writer_task.abort();
+}
+
+fn ws_enabled() -> bool {
+    std::env::var("GHOST_WS_FRONT")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn ws_listen_addr() -> SocketAddr {
+    std::env::var("GHOST_WS_FRONT_LISTEN")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<SocketAddr>().ok())
+        .unwrap_or_else(|| "0.0.0.0:8443".parse().expect("valid ws listen addr"))
+}
+
+fn ws_path() -> String {
+    std::env::var("GHOST_WS_PATH")
+        .ok()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "/ws".to_string())
+}
+
+fn spawn_ws() {
+    if !ws_enabled() {
+        return;
+    }
+    let Some(token) = label_token() else {
+        tracing::error!("WS front: GHOST_WS_FRONT=1 requires GHOST_REALITY_TOKEN");
+        return;
+    };
+    let listen = ws_listen_addr();
+    let path = ws_path();
+    let sni = origin().sni;
+    tokio::spawn(async move {
+        let Ok(acceptor) = front::tls_acceptor(&sni) else {
+            tracing::error!("WS front: failed to build TLS acceptor");
+            return;
+        };
+        let listener = match tokio::net::TcpListener::bind(listen).await {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::error!(%listen, error = %e, "WS front: cannot bind");
+                return;
+            }
+        };
+        tracing::warn!(%listen, %path, "WS front: listening (Cloudflare-compatible TLS+WSS)");
+        loop {
+            let (tcp, peer) = match listener.accept().await {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let _ = tcp.set_nodelay(true);
+            let acceptor = acceptor.clone();
+            let path = path.clone();
+            let token = token.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                match ws::accept_upgrade(&mut tls, &path, &token).await {
+                    Ok(true) => {
+                        let Some(inbound) = ingress() else { return };
+                        tracing::warn!(%peer, "WS front: tunnel open");
+                        let (_, queue) = path_channel(peer);
+                        carry_ws(tls, peer, queue, inbound).await;
+                        tracing::warn!(%peer, "WS front: tunnel closed");
+                    }
+                    Ok(false) => {}
+                    Err(e) => tracing::debug!(%peer, error = %e, "WS front: upgrade failed"),
+                }
+            });
+        }
+    });
+}
+
+async fn carry_ws<S>(
+    stream: S,
+    key: SocketAddr,
+    mut queue: mpsc::UnboundedReceiver<Vec<u8>>,
+    inbound: mpsc::UnboundedSender<Inbound>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut reader, mut writer) = tokio::io::split(stream);
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(frame) = queue.recv().await {
+            if let Err(e) = ws::write_message(&mut writer, &frame, false).await {
+                tracing::debug!(peer = %key, error = %e, "WS front: write failed");
+                return;
+            }
+        }
+    });
+
+    loop {
+        match ws::read_message(&mut reader).await {
+            Ok(Some(frame)) => {
+                let session = net::parse_session_hash(&frame);
+                if session != [0, 0, 0, 0] {
+                    sessions().insert(session, key);
+                }
+                if inbound.send((frame, key)).is_err() {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                tracing::debug!(peer = %key, error = %e, "WS front: read failed");
                 break;
             }
         }

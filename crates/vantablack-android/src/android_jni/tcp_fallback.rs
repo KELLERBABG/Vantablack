@@ -14,12 +14,26 @@ use std::os::unix::io::FromRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use vantablack_core::ghost::v2::front;
+use vantablack_core::ghost::v2::{front, ws};
 
 pub(super) struct TcpFrontBridge {
     local_addr: SocketAddr,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
+}
+
+/// Optional WSS mode encoding in the existing `sni` parameter:
+/// `"ws:<token>@<host>"` upgrades over RFC 6455 WebSocket (`/ws?token=<token>`).
+/// Any other string keeps the direct REALITY TLS length-prefixed framing.
+fn parse_ws_target(raw: &str) -> Option<(String, String)> {
+    let rest = raw.strip_prefix("ws:")?;
+    let (token, host) = rest.split_once('@')?;
+    let token = token.trim();
+    let host = host.trim();
+    if token.is_empty() || host.is_empty() {
+        return None;
+    }
+    Some((token.to_string(), host.to_string()))
 }
 
 impl TcpFrontBridge {
@@ -58,17 +72,56 @@ impl TcpFrontBridge {
                     let Ok(tokio_tcp) = tokio::net::TcpStream::from_std(std_tcp) else {
                         return;
                     };
-                    let Ok(tls) = front::dial_stream(tokio_tcp, &sni).await else {
-                        return;
-                    };
                     let Ok(udp) = tokio::net::UdpSocket::from_std(local_udp) else {
                         return;
                     };
-                    let (mut rd, mut wr) = tokio::io::split(tls);
                     let mut peer_udp: Option<SocketAddr> = None;
                     let mut buf = vec![0u8; front::FRONT_FRAME_MAX.min(4096)];
                     let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
 
+                    if let Some((token, host)) = parse_ws_target(&sni) {
+                        let Ok(mut tls) = front::dial_stream(tokio_tcp, &host).await else {
+                            return;
+                        };
+                        let path = format!("/ws?token={token}");
+                        if ws::client_upgrade(&mut tls, &host, &path).await.is_err() {
+                            return;
+                        }
+                        let (mut rd, mut wr) = tokio::io::split(tls);
+                        while !stop_flag.load(Ordering::Relaxed) {
+                            tokio::select! {
+                                recv = udp.recv_from(&mut buf) => {
+                                    match recv {
+                                        Ok((n, src)) if n > 0 => {
+                                            peer_udp = Some(src);
+                                            if ws::write_message(&mut wr, &buf[..n], true).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Ok(_) => {}
+                                        Err(_) => break,
+                                    }
+                                }
+                                frame = ws::read_message(&mut rd) => {
+                                    match frame {
+                                        Ok(Some(bytes)) => {
+                                            if let Some(dst) = peer_udp {
+                                                let _ = udp.send_to(&bytes, dst).await;
+                                            }
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                                _ = tick.tick() => {}
+                            }
+                        }
+                        return;
+                    }
+
+                    let Ok(tls) = front::dial_stream(tokio_tcp, &sni).await else {
+                        return;
+                    };
+                    let (mut rd, mut wr) = tokio::io::split(tls);
                     while !stop_flag.load(Ordering::Relaxed) {
                         tokio::select! {
                             recv = udp.recv_from(&mut buf) => {
