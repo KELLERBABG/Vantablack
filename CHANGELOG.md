@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.8.34] - 2026-12-21
+
+### Android TCP/443 REALITY Fallback Wiring
+- **Automatic TCP/443 fallback in `GhostVpnService.kt` (`android/app/src/main/kotlin/dev/globalghost/net/GhostVpnService.kt`).**
+  Reads `reality_sni` (or `reality_token` + `reality_origin`) from `vantablack_prefs` and, when UDP
+  fails to establish an active hub after ~15 s (e.g., UDP/443-blocked corporate Wi-Fi), opens a
+  `VpnService.protect()`-ed TCP/443 socket to the hub and bridges the tunnel through
+  `GhostCore.startTcpFallback`. Cleans up with `GhostCore.stopTcpFallback` on shutdown.
+
 ## [3.8.33] - 2026-12-20
 
 ### REALITY TCP/443 Fallback, Android REKEY Fix & Hot-Path Log Throttle

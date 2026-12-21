@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.SocketAddress
 import java.nio.channels.DatagramChannel
 
@@ -38,6 +39,8 @@ class GhostVpnService : VpnService() {
     private var searchDomain: String? = null
     private var activeNetwork: Network? = null
     @Volatile private var fullTunnelActive = false
+    @Volatile private var tcpFallbackActive = false
+    @Volatile private var tcpFallbackAttempts = 0
     @Volatile private var tunMtu = 1280
     private val tunnelLock = Any()
 
@@ -342,6 +345,27 @@ class GhostVpnService : VpnService() {
                                     fullTunnelActive = false
                                 }
                             }
+                            if (!tcpFallbackActive && tick >= 1 && tcpFallbackAttempts < 3) {
+                                val sni = configuredRealitySni()
+                                if (sni.isNotEmpty()) {
+                                    val candidates = LinkedHashSet<String>()
+                                    (hubAddr as? InetSocketAddress)?.let { h ->
+                                        val host = h.address?.hostAddress ?: h.hostName
+                                        if (host.isNotEmpty()) candidates.add(host)
+                                    }
+                                    for (peer in peers) {
+                                        val host = peer.substringBeforeLast(':').trim()
+                                        if (host.isNotEmpty()) candidates.add(host)
+                                    }
+                                    candidates.add("94.237.84.133")
+                                    candidates.add("83.136.248.61")
+                                    tcpFallbackAttempts++
+                                    for (host in candidates) {
+                                        if (!running) break
+                                        if (tryStartTcpFallback(ptr, host, sni)) break
+                                    }
+                                }
+                            }
                         }
                         // A6: the probe ladder proved the path clamps below 1280;
                         // the only way to shrink the inner MTU is a TUN rebuild.
@@ -552,8 +576,13 @@ class GhostVpnService : VpnService() {
         stopPumps()
 
         if (p != 0L) {
+            if (tcpFallbackActive) {
+                try { GhostCore.stopTcpFallback(p) } catch (_: Throwable) {}
+            }
             try { GhostCore.destroy(p) } catch (_: Throwable) {}
         }
+        tcpFallbackActive = false
+        tcpFallbackAttempts = 0
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -563,6 +592,43 @@ class GhostVpnService : VpnService() {
                 stopForeground(true)
             }
         } catch (_: Throwable) {}
+    }
+
+    private fun configuredRealitySni(): String {
+        val prefs = getSharedPreferences("vantablack_prefs", MODE_PRIVATE)
+        val explicitSni = prefs.getString("reality_sni", "")?.trim().orEmpty()
+        if (explicitSni.isNotEmpty()) return explicitSni
+        val token = prefs.getString("reality_token", "")?.trim().orEmpty()
+        if (token.isEmpty()) return ""
+        val origin = prefs.getString("reality_origin", "www.cloudflare.com")?.trim().orEmpty()
+            .ifEmpty { "www.cloudflare.com" }
+        return "$token.$origin"
+    }
+
+    private fun tryStartTcpFallback(p: Long, hubHost: String, sni: String): Boolean {
+        var sock: Socket? = null
+        return try {
+            val tcp = Socket()
+            sock = tcp
+            tcp.tcpNoDelay = true
+            protect(tcp)
+            tcp.connect(InetSocketAddress(hubHost, 443), 5000)
+            val fd = ParcelFileDescriptor.fromSocket(tcp).detachFd()
+            sock = null
+            val bridgeAddr = GhostCore.startTcpFallback(p, fd, sni)
+            if (bridgeAddr.isNotEmpty()) {
+                tcpFallbackActive = true
+                GhostCore.connectPeer(p, bridgeAddr)
+                android.util.Log.i("Vantablack", "TCP/443 REALITY fallback active -> $hubHost:443 via $bridgeAddr")
+                true
+            } else {
+                false
+            }
+        } catch (t: Throwable) {
+            android.util.Log.w("Vantablack", "TCP/443 REALITY fallback to $hubHost:443 failed: ${t.message}")
+            try { sock?.close() } catch (_: Throwable) {}
+            false
+        }
     }
 
     override fun onDestroy() {
