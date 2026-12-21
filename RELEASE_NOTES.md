@@ -1,5 +1,5 @@
-# Vantablack v3.8.37 — Live WSS Fallback Status & Error Reporting
+# Vantablack v3.8.38 — Immediate Cloudflare WSS Fallback
 
-Vantablack **v3.8.37** makes `TcpFrontBridge` wait for the TLS 1.3 + WebSocket upgrade before reporting success, strips URL prefixes from `reality_origin`, and displays exact live fallback status or errors directly in the **REALITY TCP/443 Fallback** card on Android.
+Vantablack **v3.8.38** triggers the Cloudflare-fronted `WSS` fallback immediately on connect (without waiting for `fetchBootstrapPeers` or a 15 s tick delay) whenever a custom `reality_origin` (such as `edge.kellersystems.dev`) is configured and no UDP hub is active.
 
 For full release notes and version-by-version changes, see the [**Detailed Update Logs**](https://vantablack.kellersystems.dev/docs#changelog).

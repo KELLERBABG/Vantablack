@@ -306,6 +306,22 @@ class GhostVpnService : VpnService() {
                         }
                     }
 
+                    // 2b. If a custom Cloudflare-fronted WSS origin (e.g. edge.kellersystems.dev)
+                    // is configured and no UDP hub is active yet, try WSS immediately without
+                    // waiting for fetchBootstrapPeers() or the 15s tick delay.
+                    val preActive = try { GhostCore.getActiveHub(ptr) } catch (_: Throwable) { "" }
+                    if (preActive.isEmpty() && !tcpFallbackActive && tcpFallbackAttempts < 3) {
+                        val prefs = getSharedPreferences("vantablack_prefs", MODE_PRIVATE)
+                        val token = prefs.getString("reality_token", "")?.trim().orEmpty()
+                        val origin = cleanHost(
+                            prefs.getString("reality_origin", "www.cloudflare.com") ?: "www.cloudflare.com"
+                        ).ifEmpty { "www.cloudflare.com" }
+                        if (token.isNotEmpty() && !origin.equals("www.cloudflare.com", ignoreCase = true)) {
+                            tcpFallbackAttempts++
+                            tryStartTcpFallback(ptr, origin, "ws:$token@$origin")
+                        }
+                    }
+
                     // 3. Sync with Cloudflare Worker tracker (non-blocking connectPeer skips already-connected peers)
                     val fp = try { GhostCore.getFingerprint(ptr) } catch (_: Throwable) { "" }
                     val selfEndpoint = if (lanIp.isNotEmpty() && lanIp != "127.0.0.1") "$lanIp:55225" else ""

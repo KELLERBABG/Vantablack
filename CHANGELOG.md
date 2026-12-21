@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.8.38] - 2026-12-21
+
+### Immediate Cloudflare WSS Fallback Trigger
+- **Immediate `WSS` attempt on `tick == 0` (`GhostVpnService.kt`).**
+  When a custom Cloudflare-fronted `reality_origin` (other than `www.cloudflare.com`) and
+  `reality_token` are configured and no active hub exists yet, attempts `WSS` immediately before
+  `fetchBootstrapPeers` and without waiting for the 15 s tick delay, updating the live status card.
+
 ## [3.8.37] - 2026-12-21
 
 ### Synchronous WSS Handshake Status & Live Fallback Diagnostics
