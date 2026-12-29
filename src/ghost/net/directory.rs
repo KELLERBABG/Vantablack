@@ -44,16 +44,17 @@ impl ExitGateway {
     }
 }
 
-/// The Frankfurt exit node (`94.237.84.133:443`).
+/// Placeholder entry while hosted VPS exits are paused (`addr` intentionally empty).
 pub const VB_S_DE_FR: ExitGateway = ExitGateway {
     label: "VB-S [DE-FR]",
     country: "Germany",
     city: "Frankfurt",
-    addr: "94.237.84.133:443",
+    addr: "",
 };
 
 /// Every built-in exit gateway, in the order a picker shows them.
-pub const BUILTIN: [&ExitGateway; 1] = [&VB_S_DE_FR];
+/// Empty while hosted VPS exits are paused so clients never dial recycled IPs.
+pub const BUILTIN: [&ExitGateway; 0] = [];
 
 /// The exit gateway this release is configured with.
 pub fn builtin() -> &'static ExitGateway {
@@ -99,33 +100,21 @@ mod tests {
         let g = builtin();
         assert_eq!(g.name(), "VB-S [DE-FR]");
         assert!(g.name().starts_with("VB-S ["));
-        // DE = country, FR = first two letters of the city
         assert_eq!(g.label, format!("VB-S [{}-FR]", "DE"));
         assert_eq!(g.region(), "Germany · Frankfurt");
         assert!(!g.display().contains(':'));
-        assert!(!g.display().contains(g.addr));
-        assert!(!g.display().contains("94.237"));
     }
 
     #[test]
-    fn the_table_is_exactly_the_one_configured_gateway() {
-        assert_eq!(BUILTIN.len(), 1);
-        assert_eq!(builtin().addr, "94.237.84.133:443");
-        let parsed = builtin()
-            .addr
-            .parse::<std::net::SocketAddr>()
-            .expect("the stored address must parse");
-        assert_eq!(parsed.port(), 443);
-        assert!(!parsed.ip().is_loopback());
-        assert!(!parsed.ip().is_unspecified());
+    fn the_table_is_empty_while_hosted_exits_are_paused() {
+        assert!(BUILTIN.is_empty());
+        assert!(builtin().addr.is_empty());
     }
 
     #[test]
-    fn lookups_match_the_stored_address_and_nothing_else() {
-        assert!(for_addr("94.237.84.133:443").is_some());
-        assert!(for_addr(" 94.237.84.133:443 ").is_some());
-        assert!(for_addr("udp://94.237.84.133:443").is_some());
-        assert!(for_addr("94.237.84.133:444").is_none());
+    fn lookups_return_none_when_no_builtin_gateway_is_configured() {
+        assert!(for_addr("94.237.84.133:443").is_none());
+        assert!(for_addr("83.136.248.61:443").is_none());
         assert!(for_addr("10.66.0.1:443").is_none());
         assert!(for_addr("").is_none());
         assert!(for_addr("not-an-address").is_none());
@@ -137,9 +126,5 @@ mod tests {
         assert_eq!(shown, UNKNOWN_LABEL);
         assert!(!shown.contains("192.0.2.7"));
         assert!(!shown.contains(':'));
-        assert_eq!(
-            display_for_addr("94.237.84.133:443"),
-            "VB-S [DE-FR] · Germany · Frankfurt"
-        );
     }
 }

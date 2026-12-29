@@ -115,7 +115,9 @@ const GHOST_CENSUS_MAGIC: &[u8] = b"GHOST_CENSUS__";
 pub(crate) const GHOST_BYE_MAGIC: &[u8] = b"GHOST_BYE_____";
 const MAX_PEX_PEERS: usize = 32;
 
-const EMBEDDED_SEEDS: &[&str] = &["94.237.84.133:443", "83.136.248.61:443"];
+// Built-in WAN VPS seeds cleared while hosted exits are paused; pass `GHOST_SEEDS`
+// or pair peers via LAN / invite URI instead.
+const EMBEDDED_SEEDS: &[&str] = &[];
 
 // Optional HTTP bootstrap tracker (retired from default Cloudflare KV in favor of
 // direct UDP/443 VPS seeds above). When set via `GHOST_BOOTSTRAP_URL`, it must be

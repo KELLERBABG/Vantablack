@@ -386,8 +386,6 @@ class GhostVpnService : VpnService() {
                                             val host = peer.substringBeforeLast(':').trim()
                                             if (host.isNotEmpty()) candidates.add(host)
                                         }
-                                        candidates.add("94.237.84.133")
-                                        candidates.add("83.136.248.61")
                                         for (host in candidates) {
                                             if (!running) break
                                             if (tryStartTcpFallback(ptr, host, sni)) break
