@@ -57,6 +57,53 @@ pub(crate) fn canonicalize_addr(addr: std::net::SocketAddr) -> std::net::SocketA
     }
 }
 
+/// Resolve either a literal `ip:port` or a DNS `host:port` (preferring IPv4).
+pub(crate) fn resolve_socket_addr(raw: &str) -> Option<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(sa) = trimmed.parse::<std::net::SocketAddr>() {
+        return Some(canonicalize_addr(sa));
+    }
+    let addrs: Vec<std::net::SocketAddr> = trimmed
+        .to_socket_addrs()
+        .ok()?
+        .map(canonicalize_addr)
+        .collect();
+    addrs
+        .iter()
+        .copied()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first().copied())
+}
+
+/// Cached operating regime (defaults to `Fast` / 1-hop) so the packet path
+/// never hits `std::env::var` per frame.
+static CACHED_REGIME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub(crate) fn cached_regime() -> vantablack_core::ghost::v2::regime::Regime {
+    use vantablack_core::ghost::v2::regime::Regime;
+    match CACHED_REGIME.load(Ordering::Relaxed) {
+        1 => Regime::Shielded,
+        2 => Regime::Ghost,
+        3 => Regime::Vantablack,
+        _ => Regime::Fast,
+    }
+}
+
+pub(crate) fn set_cached_regime(regime: vantablack_core::ghost::v2::regime::Regime) {
+    use vantablack_core::ghost::v2::regime::Regime;
+    let v = match regime {
+        Regime::Fast => 0,
+        Regime::Shielded => 1,
+        Regime::Ghost => 2,
+        Regime::Vantablack => 3,
+    };
+    CACHED_REGIME.store(v, Ordering::Relaxed);
+}
+
 use std::ffi::c_void;
 
 extern "C" {
@@ -98,6 +145,10 @@ impl AndroidTun {
             wake_fd: std::sync::atomic::AtomicI32::new(-1),
             registered: std::sync::atomic::AtomicI32::new(-1),
         }
+    }
+
+    pub fn fd(&self) -> i32 {
+        self.fd.load(Ordering::Acquire)
     }
 
     pub fn set_fd(&self, fd: i32) {
@@ -292,9 +343,21 @@ pub struct AndroidCore {
     pub handover_validated: AtomicBool,
     /// Optional TCP/443 REALITY front fallback bridge (used on UDP-blocked Wi-Fi).
     pub(super) tcp_bridge: Mutex<Option<tcp_fallback::TcpFrontBridge>>,
+    /// Timestamp (ms since epoch) when the last keepalive probe was sent (for RTT).
+    pub(super) ka_sent_ms: AtomicU64,
+    /// Active non-blocking Ad-Shield DNS forwarding tasks (bounded).
+    pub(super) dns_inflight: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl AndroidCore {
+    pub(super) fn is_tcp_bridge_addr(&self, peer: std::net::SocketAddr) -> bool {
+        self.tcp_bridge
+            .lock()
+            .as_ref()
+            .map(|b| b.is_alive() && canonicalize_addr(b.local_addr()) == canonicalize_addr(peer))
+            .unwrap_or(false)
+    }
+
     fn install_session(&self, key: [u8; 32], sh: [u8; 4]) {
         *self.session_key.lock() = Some(key);
         *self.session_hash.lock() = sh;
@@ -349,6 +412,7 @@ impl Drop for AndroidCore {
 }
 
 static HANDOVER_COUNT: AtomicU64 = AtomicU64::new(0);
+static LAST_RTT_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 
 mod handover;
 mod jni_exports;

@@ -263,11 +263,7 @@ pub(super) fn control_frame(
         flags: vantablack_core::ghost::net::FLAG_TUNNEL,
         tail: [0u8; vantablack_core::ghost::net::JITTER_MAX],
     };
-    let compact = std::env::var(vantablack_core::ghost::v2::regime::REGIME_ENV)
-        .ok()
-        .and_then(|r| vantablack_core::ghost::v2::regime::Regime::parse(&r))
-        .map(|r| !r.timing_hardened())
-        .unwrap_or(false);
+    let compact = !cached_regime().timing_hardened();
     if compact {
         vantablack_core::ghost::net::try_build_gtf_v2_compact_frame(&meta, &shard, &tag)
             .unwrap_or_default()
@@ -311,11 +307,7 @@ fn tunnel_frame(
         flags: vantablack_core::ghost::net::FLAG_TUNNEL,
         tail: [0u8; vantablack_core::ghost::net::JITTER_MAX],
     };
-    let compact = std::env::var(vantablack_core::ghost::v2::regime::REGIME_ENV)
-        .ok()
-        .and_then(|r| vantablack_core::ghost::v2::regime::Regime::parse(&r))
-        .map(|r| !r.timing_hardened())
-        .unwrap_or(false);
+    let compact = !cached_regime().timing_hardened();
     if compact {
         vantablack_core::ghost::net::try_build_gtf_v2_compact_frame(&meta, &shard, &tag)
             .unwrap_or_default()
@@ -613,27 +605,13 @@ fn detect_local_lan_subnets() -> (Vec<[u8; 3]>, std::collections::HashSet<std::n
         std::collections::HashSet::new();
 
     if let Ok(temp_sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
-        for third in 0..=254u8 {
-            let target = std::net::SocketAddr::new(
-                std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, third, 1)),
-                80,
-            );
-            if temp_sock.connect(target).is_ok() {
-                if let Ok(la) = temp_sock.local_addr() {
-                    if let std::net::IpAddr::V4(v4) = la.ip() {
-                        local_ips.insert(v4);
-                        let vo = v4.octets();
-                        if [vo[0], vo[1], vo[2]] == [192, 168, third] {
-                            let sn = [192, 168, third];
-                            if !subnets.contains(&sn) {
-                                subnets.push(sn);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let extra_prefixes: &[[u8; 3]] = &[
+        // Probe only common home/mobile LAN prefixes instead of all 255 192.168.x.1 subnets.
+        let common_prefixes: &[[u8; 3]] = &[
+            [192, 168, 0],
+            [192, 168, 1],
+            [192, 168, 2],
+            [192, 168, 178],
+            [192, 168, 43],
             [10, 0, 0],
             [10, 0, 1],
             [10, 1, 0],
@@ -643,7 +621,7 @@ fn detect_local_lan_subnets() -> (Vec<[u8; 3]>, std::collections::HashSet<std::n
             [172, 16, 0],
             [172, 16, 1],
         ];
-        for p in extra_prefixes {
+        for p in common_prefixes {
             let target = std::net::SocketAddr::new(
                 std::net::IpAddr::V4(std::net::Ipv4Addr::new(p[0], p[1], p[2], 1)),
                 80,
@@ -835,7 +813,11 @@ pub(super) fn initiate_nonblocking_handshake(
 ) -> bool {
     let peer = canonicalize_addr(peer);
     if let std::net::IpAddr::V4(v4) = peer.ip() {
-        if v4.is_loopback() || v4.is_unspecified() {
+        if v4.is_unspecified() {
+            return false;
+        }
+        // Allow loopback ONLY when targeting the active local TCP/443 fallback bridge.
+        if v4.is_loopback() && !core.is_tcp_bridge_addr(peer) {
             return false;
         }
         if *core.lan_ip.lock() == Some(v4) {
@@ -1214,29 +1196,59 @@ fn pump_once_into(
         }
 
         if core.hub_addr.is_none() || core.session_key.lock().is_none() {
-            if let Ok(dns_sock) = UdpSocket::bind("0.0.0.0:0") {
-                let _ = dns_sock.set_read_timeout(Some(Duration::from_millis(1200)));
-                let _ = dns_sock.send_to(dns_payload, "1.1.1.1:53");
-                let mut dns_buf = [0u8; 1500];
-                let recv_res = dns_sock.recv_from(&mut dns_buf).or_else(|_| {
-                    let _ = dns_sock.send_to(dns_payload, "9.9.9.9:53");
-                    dns_sock.recv_from(&mut dns_buf)
-                });
-                if let Ok((rn, _)) = recv_res {
-                    let filtered =
-                        vantablack_core::ghost::net::adblock::filter_dns_response(&dns_buf[..rn]);
-                    let reply_dns = filtered.as_deref().unwrap_or(&dns_buf[..rn]);
-                    if let Some(reply_pkt) =
-                        vantablack_core::ghost::net::adblock::synthesize_ipv4_udp_reply(
-                            &buf[..n],
-                            reply_dns,
-                        )
-                    {
-                        if let Some(t) = core.tun.as_ref() {
-                            let _ = t.write_packet(&reply_pkt);
-                        }
-                        core.rx_ctr.fetch_add(1, Ordering::Relaxed);
-                    }
+            // Forward DNS off the TUN pump thread so one slow lookup never stalls all packets.
+            const MAX_INFLIGHT_DNS: usize = 8;
+            let current = core.dns_inflight.load(Ordering::Relaxed);
+            if current < MAX_INFLIGHT_DNS {
+                let tun_fd = core.tun.as_ref().map(|t| t.fd()).unwrap_or(-1);
+                if tun_fd >= 0 {
+                    let pkt_copy = buf[..n].to_vec();
+                    let query_copy = dns_payload.to_vec();
+                    let inflight = Arc::clone(&core.dns_inflight);
+                    let rx_ctr = Arc::clone(&core.rx_ctr);
+                    inflight.fetch_add(1, Ordering::Relaxed);
+                    let _ = std::thread::Builder::new()
+                        .name("ggn-dns".into())
+                        .spawn(move || {
+                            struct Guard(Arc<std::sync::atomic::AtomicUsize>);
+                            impl Drop for Guard {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::Relaxed);
+                                }
+                            }
+                            let _guard = Guard(inflight);
+                            if let Ok(dns_sock) = UdpSocket::bind("0.0.0.0:0") {
+                                let _ = dns_sock.set_read_timeout(Some(Duration::from_millis(750)));
+                                let _ = dns_sock.send_to(&query_copy, "1.1.1.1:53");
+                                let mut dns_buf = [0u8; 1500];
+                                let recv_res = dns_sock.recv_from(&mut dns_buf).or_else(|_| {
+                                    let _ = dns_sock.send_to(&query_copy, "9.9.9.9:53");
+                                    dns_sock.recv_from(&mut dns_buf)
+                                });
+                                if let Ok((rn, _)) = recv_res {
+                                    let filtered =
+                                        vantablack_core::ghost::net::adblock::filter_dns_response(
+                                            &dns_buf[..rn],
+                                        );
+                                    let reply_dns = filtered.as_deref().unwrap_or(&dns_buf[..rn]);
+                                    if let Some(reply_pkt) =
+                                        vantablack_core::ghost::net::adblock::synthesize_ipv4_udp_reply(
+                                            &pkt_copy,
+                                            reply_dns,
+                                        )
+                                    {
+                                        unsafe {
+                                            write(
+                                                tun_fd,
+                                                reply_pkt.as_ptr() as *const c_void,
+                                                reply_pkt.len(),
+                                            );
+                                        }
+                                        rx_ctr.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                        });
                 }
             }
             return true;
@@ -1266,19 +1278,12 @@ fn pump_once_into(
     }
 
     if let Some(wire) = seal_from_tun(&core.state, &buf[..n]) {
-        let wants_multihop = std::env::var(vantablack_core::ghost::v2::regime::REGIME_ENV)
-            .ok()
-            .and_then(|r| vantablack_core::ghost::v2::regime::Regime::parse(&r))
-            .map(|r| r.hops().hops() > 1)
-            .unwrap_or(false);
+        let regime = cached_regime();
+        let wants_multihop = regime.hops().hops() > 1;
 
         let multihop_target = if wants_multihop {
             if let std::net::SocketAddr::V4(hub_v4) = hub {
-                let wanted_relays = std::env::var(vantablack_core::ghost::v2::regime::REGIME_ENV)
-                    .ok()
-                    .and_then(|r| vantablack_core::ghost::v2::regime::Regime::parse(&r))
-                    .map(|r| (r.hops().hops() as usize).saturating_sub(1))
-                    .unwrap_or(1);
+                let wanted_relays = (regime.hops().hops() as usize).saturating_sub(1);
                 let has_lan = core.lan_ip.lock().is_some();
                 let kp = core.known_peers.lock();
                 let mut candidates: Vec<(std::net::SocketAddrV4, [u8; 32], [u8; 4])> = kp
@@ -1685,6 +1690,19 @@ fn handle_downlink(
                         }
                         if wire == GHOST_KA_MAGIC || wire == GHOST_KP_MAGIC {
                             core.state.note_inbound();
+                            if wire == GHOST_KP_MAGIC {
+                                let sent = core.ka_sent_ms.load(Ordering::Relaxed);
+                                if sent > 0 {
+                                    let now_ms = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as u64)
+                                        .unwrap_or(0);
+                                    let rtt = now_ms.saturating_sub(sent);
+                                    if rtt < 60_000 {
+                                        LAST_RTT_MS.store(rtt, Ordering::Relaxed);
+                                    }
+                                }
+                            }
                             return false;
                         }
                         if wire.starts_with(vantablack_core::ghost::session::REKEY_MAGIC)

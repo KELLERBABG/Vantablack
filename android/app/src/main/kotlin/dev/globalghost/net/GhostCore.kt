@@ -158,6 +158,9 @@ object GhostCore {
      */
     external fun startTcpFallback(ptr: Long, tcpFd: Int, sni: String): String
 
+    /** Returns true while the active TCP/443 REALITY/WSS fallback bridge thread is alive. */
+    external fun isTcpFallbackAlive(ptr: Long): Boolean
+
     /** Stop the active TCP/443 REALITY front fallback bridge, if any. */
     external fun stopTcpFallback(ptr: Long)
 }

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [3.8.39] - 2026-12-30
+
+### 1-Hop Android Connection Fixes & Honest Telemetry
+- **Unblocked TCP/443 REALITY & WSS fallback (`pump.rs`, `tcp_fallback.rs`, `jni_exports.rs`, `GhostCore.kt`, `GhostVpnService.kt`).**
+  Allows loopback handshakes explicitly for the active `TcpFrontBridge` endpoint, tracks bridge
+  liveness via `isTcpFallbackAlive()`, and resets fallback retry attempts on network handover.
+- **1-hop defaults & hot-path fixes (`MainActivity.kt`, `mod.rs`, `pump.rs`).**
+  Defaults Android privacy regime to `fast` (1-hop, compact frames) backed by an atomic cache
+  instead of per-packet `std::env::var` lookups. Moves Ad-Shield DNS forwarding off `ggn-pump`
+  into a bounded worker (`MAX_INFLIGHT_DNS = 8`, `750 ms` timeout) and trims LAN subnet probing
+  from 255 `192.168.x.1` prefixes to common home/mobile subnets.
+- **Hostname resolution & rendezvous parsing (`mod.rs`, `jni_exports.rs`, `GhostVpnService.kt`).**
+  Resolves DNS hostnames in `hub_addr` via `resolve_socket_addr()`, honors `EXTRA_RENDEZVOUS_URL`
+  in `fetchBootstrapPeers()`, and replaces naive quote-regex scraping with `org.json` parsing.
+- **Honest status & live RTT (`jni_exports.rs`, `pump.rs`, `GhostVpnService.kt`).**
+  Reports `"Ad-Shield"` / `"Local DNS · No exit hub"`, `"Direct Peer"` (`LAN/WAN · 1-Hop`), or
+  `"Disconnected"` instead of inactive VPS labels, and records keepalive RTT on `GHOST_KP_MAGIC`.
+
 ## [3.8.38] - 2026-12-21
 
 ### Immediate Cloudflare WSS Fallback Trigger

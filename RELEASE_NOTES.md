@@ -1,5 +1,5 @@
-# Vantablack v3.8.38 — Immediate Cloudflare WSS Fallback
+# Vantablack v3.8.39 — 1-Hop Android Fixes & Honest Status
 
-Vantablack **v3.8.38** triggers the Cloudflare-fronted `WSS` fallback immediately on connect (without waiting for `fetchBootstrapPeers` or a 15 s tick delay) whenever a custom `reality_origin` (such as `edge.kellersystems.dev`) is configured and no UDP hub is active.
+Vantablack **v3.8.39** fixes Android connectivity and performance for 1-hop / self-hosted operation: defaults to `fast` (1-hop, compact frames) with a cached regime, unblocks TCP/443 REALITY & WSS fallback (loopback bridge handshake + liveness detection), resolves DNS hostnames in `hub_addr`, honors `EXTRA_RENDEZVOUS_URL` with proper JSON parsing, moves Ad-Shield DNS forwarding off the pump thread, trims LAN subnet probing, records live keepalive RTT, and reports honest connection labels instead of stale VPS names.
 
 For full release notes and version-by-version changes, see the [**Detailed Update Logs**](https://vantablack.kellersystems.dev/docs#changelog).

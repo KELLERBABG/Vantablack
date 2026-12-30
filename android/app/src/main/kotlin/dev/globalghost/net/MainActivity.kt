@@ -893,8 +893,8 @@ class MainActivity : Activity() {
 
         // ── Operating Regime & QEL Parity Card ──
         val regimes = arrayOf("fast", "shielded", "ghost", "vantablack")
-        var activeRegime = prefs.getString("regime", "ghost") ?: "ghost"
-        if (!regimes.contains(activeRegime)) activeRegime = "ghost"
+        var activeRegime = prefs.getString("regime", "fast") ?: "fast"
+        if (!regimes.contains(activeRegime)) activeRegime = "fast"
         var qelEnabled = prefs.getBoolean("qel_enabled", true)
         try {
             GhostCore.setRegime(activeRegime)

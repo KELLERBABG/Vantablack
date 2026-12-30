@@ -82,6 +82,8 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_init(
         pending_sock: Mutex::new(None),
         handover_validated: AtomicBool::new(false),
         tcp_bridge: Mutex::new(None),
+        ka_sent_ms: AtomicU64::new(0),
+        dns_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     });
     Box::into_raw(core) as jlong
 }
@@ -238,6 +240,7 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_setRegime(
         Err(_) => return,
     };
     if let Some(parsed) = vantablack_core::ghost::v2::regime::Regime::parse(&raw) {
+        set_cached_regime(parsed);
         std::env::set_var(
             vantablack_core::ghost::v2::regime::REGIME_ENV,
             parsed.as_str(),
@@ -270,10 +273,7 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_getXrayJson<'local>(
         }
         None => (0, false, String::new(), None),
     };
-    let regime = std::env::var(vantablack_core::ghost::v2::regime::REGIME_ENV)
-        .ok()
-        .and_then(|s| vantablack_core::ghost::v2::regime::Regime::parse(&s))
-        .unwrap_or(vantablack_core::ghost::v2::regime::Regime::Ghost);
+    let regime = cached_regime();
     let state = vantablack_core::ghost::v2::api::ApiState {
         peers: if connected { peers.max(1) } else { peers },
         regime,
@@ -327,8 +327,7 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_start(
         && !addr.starts_with("0.0.0.0")
         && !addr.starts_with("192.0.2.1")
     {
-        if let Ok(hub) = addr.parse::<std::net::SocketAddr>() {
-            let hub = canonicalize_addr(hub);
+        if let Some(hub) = resolve_socket_addr(&addr) {
             *core.pinned_hub.lock() = Some(hub);
             core.hub_addr = Some(hub);
             if let Some((key, sh)) = perform_handshake(&sock, hub, &core.identity) {
@@ -463,6 +462,13 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_sendKeepalives(
     // `sendmmsg`. Keepalives go to every known peer at once, so this turns N
     // syscalls into one.
     let mut pending: Vec<(Vec<u8>, std::net::SocketAddr)> = Vec::with_capacity(targets.len());
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if now_ms > 0 {
+        core.ka_sent_ms.store(now_ms, Ordering::Relaxed);
+    }
     for (peer, key, sh) in targets {
         let is_hub = core.hub_addr == Some(peer);
         let (epoch, ctr, seal_key) = if is_hub {
@@ -542,7 +548,7 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_connectPeer(
         Ok(s) => s.into(),
         Err(_) => return 0,
     };
-    let Ok(peer) = addr_str.parse::<std::net::SocketAddr>() else {
+    let Some(peer) = resolve_socket_addr(&addr_str) else {
         return 0;
     };
     if initiate_nonblocking_handshake(core, sock, peer) {
@@ -574,10 +580,9 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_selectHub(
         alog!("selectHub: cleared pinned hub (auto mesh)");
         return 1;
     }
-    let Ok(peer) = addr_str.parse::<std::net::SocketAddr>() else {
+    let Some(peer) = resolve_socket_addr(&addr_str) else {
         return 0;
     };
-    let peer = canonicalize_addr(peer);
     *core.pinned_hub.lock() = Some(peer);
     core.hub_addr = Some(peer);
     core.multi_hop_logged.store(false, Ordering::Relaxed);
@@ -625,14 +630,27 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_getActiveHub(
 /// `Germany · Frankfurt`. Deliberately never the address — a UI has no use for
 /// it, and the person holding the phone has less. See `ghost::net::directory`.
 fn exit_gateway_display(core: Option<&AndroidCore>) -> (String, String) {
-    let builtin = vantablack_core::ghost::net::directory::builtin();
     match core {
-        Some(core) if core.session_key.lock().is_some() && is_tunnel_healthy(core) => core
-            .hub_addr
-            .and_then(|a| vantablack_core::ghost::net::directory::for_addr(&a.to_string()))
-            .map(|g| (g.name().to_string(), g.region()))
-            .unwrap_or_else(|| (builtin.name().to_string(), builtin.region())),
-        _ => (builtin.name().to_string(), builtin.region()),
+        Some(core) if core.session_key.lock().is_some() && is_tunnel_healthy(core) => {
+            if let Some(addr) = core.hub_addr {
+                if core.is_tcp_bridge_addr(addr) {
+                    return ("Direct Peer (TLS/WS)".to_string(), "1-Hop Fallback".to_string());
+                }
+                if let Some(g) = vantablack_core::ghost::net::directory::for_addr(&addr.to_string())
+                {
+                    return (g.name().to_string(), g.region());
+                }
+                let kind = match addr.ip() {
+                    std::net::IpAddr::V4(v4) if v4.is_private() => "LAN · 1-Hop",
+                    _ => "WAN · 1-Hop",
+                };
+                ("Direct Peer".to_string(), kind.to_string())
+            } else {
+                ("Ad-Shield".to_string(), "Local DNS · No exit hub".to_string())
+            }
+        }
+        Some(_) => ("Ad-Shield".to_string(), "Local DNS · No exit hub".to_string()),
+        None => ("Disconnected".to_string(), String::new()),
     }
 }
 
@@ -835,6 +853,24 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_startTcpFallback(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_dev_globalghost_net_GhostCore_isTcpFallbackAlive(
+    _env: JNIEnv,
+    _class: JClass,
+    ptr: jlong,
+) -> jboolean {
+    let Some(core) = (unsafe { (ptr as *const AndroidCore).as_ref() }) else {
+        return 0;
+    };
+    let alive = core
+        .tcp_bridge
+        .lock()
+        .as_ref()
+        .map(|b| b.is_alive())
+        .unwrap_or(false);
+    alive as jboolean
+}
+
+#[no_mangle]
 pub extern "system" fn Java_dev_globalghost_net_GhostCore_stopTcpFallback(
     _env: JNIEnv,
     _class: JClass,
@@ -847,7 +883,6 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_stopTcpFallback(
 }
 
 static RENDEZVOUS_URL: Mutex<String> = Mutex::new(String::new());
-static LAST_RTT_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 
 #[no_mangle]
 pub extern "system" fn Java_dev_globalghost_net_GhostCore_importInvite(
@@ -984,13 +1019,21 @@ pub extern "system" fn Java_dev_globalghost_net_GhostCore_getConnectionPath(
     ptr: jlong,
 ) -> jni::sys::jstring {
     let path = if let Some(core) = unsafe { (ptr as *const AndroidCore).as_ref() } {
-        if let Some(hub) = core.hub_addr {
-            match hub.ip() {
-                std::net::IpAddr::V4(v4) if v4.is_private() => "Wi-Fi Direct LAN",
-                _ => "5G Direct ICE",
+        if core.session_key.lock().is_some() && is_tunnel_healthy(core) {
+            if let Some(hub) = core.hub_addr {
+                if core.is_tcp_bridge_addr(hub) {
+                    "TCP/443 Fallback (1-Hop)"
+                } else {
+                    match hub.ip() {
+                        std::net::IpAddr::V4(v4) if v4.is_private() => "Wi-Fi Direct LAN (1-Hop)",
+                        _ => "Direct 1-Hop WAN",
+                    }
+                }
+            } else {
+                "Ad-Shield (Local DNS)"
             }
         } else {
-            "5G via DERP Relay"
+            "Ad-Shield (Local DNS)"
         }
     } else {
         "Disconnected"

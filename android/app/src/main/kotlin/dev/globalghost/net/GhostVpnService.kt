@@ -38,6 +38,7 @@ class GhostVpnService : VpnService() {
     private var dnsServer: String = "10.66.0.1"
     private var searchDomain: String? = null
     private var activeNetwork: Network? = null
+    @Volatile private var rendezvousUrl: String = DEFAULT_RENDEZVOUS_URL
     @Volatile private var fullTunnelActive = false
     @Volatile private var tcpFallbackActive = false
     @Volatile private var tcpFallbackAttempts = 0
@@ -105,6 +106,7 @@ class GhostVpnService : VpnService() {
             activePtr = ptr
         }
         intent.getStringExtra(EXTRA_RENDEZVOUS_URL)?.trim()?.takeIf { it.isNotEmpty() }?.let { url ->
+            rendezvousUrl = url
             try { GhostCore.setRendezvousUrl(ptr, url) } catch (_: Throwable) {}
         }
         val queuedInvite = intent.getStringExtra(EXTRA_INVITE)?.trim()?.takeIf { it.isNotEmpty() }
@@ -306,6 +308,15 @@ class GhostVpnService : VpnService() {
                         }
                     }
 
+                    // Check if a previously started TCP/WSS fallback bridge exited.
+                    if (tcpFallbackActive) {
+                        val alive = try { GhostCore.isTcpFallbackAlive(ptr) } catch (_: Throwable) { false }
+                        if (!alive) {
+                            tcpFallbackActive = false
+                            tcpFallbackStatus = "Fallback disconnected — retrying…"
+                        }
+                    }
+
                     // 2b. If a custom Cloudflare-fronted WSS origin (e.g. edge.kellersystems.dev)
                     // is configured and no UDP hub is active yet, try WSS immediately without
                     // waiting for fetchBootstrapPeers() or the 15s tick delay.
@@ -325,7 +336,7 @@ class GhostVpnService : VpnService() {
                     // 3. Sync with Cloudflare Worker tracker (non-blocking connectPeer skips already-connected peers)
                     val fp = try { GhostCore.getFingerprint(ptr) } catch (_: Throwable) { "" }
                     val selfEndpoint = if (lanIp.isNotEmpty() && lanIp != "127.0.0.1") "$lanIp:55225" else ""
-                    val peers = fetchBootstrapPeers(activeNetwork, fp, lanIp)
+                    val peers = fetchBootstrapPeers(activeNetwork, fp, lanIp, rendezvousUrl)
                     for (peer in peers) {
                         if (!running) break
                         if (peer == selfEndpoint) continue
@@ -453,6 +464,7 @@ class GhostVpnService : VpnService() {
                     try { GhostCore.setLanIp(ptr, "") } catch (_: Throwable) {}
                 }
                 if (wasConnected && ptr != 0L) {
+                    tcpFallbackAttempts = 0
                     makeBeforeBreak(network)
                 }
             }
@@ -756,7 +768,7 @@ class GhostVpnService : VpnService() {
                     if (label.isNotEmpty()) return label
                 } catch (_: Throwable) {}
             }
-            return "VB-S [DE-FR]"
+            return "Ad-Shield"
         }
 
         fun getActiveExitNodeRegion(): String {
@@ -767,7 +779,7 @@ class GhostVpnService : VpnService() {
                     if (region.isNotEmpty()) return region
                 } catch (_: Throwable) {}
             }
-            return "Germany · Frankfurt"
+            return "Local DNS · No exit hub"
         }
 
         fun getActiveExitNode(): String {
@@ -850,16 +862,24 @@ class GhostVpnService : VpnService() {
             return fallback ?: "127.0.0.1"
         }
 
-        fun fetchBootstrapPeers(network: Network? = null, fp: String = "", lanIp: String = ""): List<String> {
-            val baseUrl = DEFAULT_RENDEZVOUS_URL
+        fun fetchBootstrapPeers(
+            network: Network? = null,
+            fp: String = "",
+            lanIp: String = "",
+            baseUrlOverride: String = DEFAULT_RENDEZVOUS_URL
+        ): List<String> {
+            val baseUrl = baseUrlOverride.trim().ifEmpty { DEFAULT_RENDEZVOUS_URL }
             if (baseUrl.isEmpty()) return emptyList()
             return try {
+                val sep = if (baseUrl.contains('?')) '&' else '?'
                 val sb = java.lang.StringBuilder(baseUrl)
+                var hasQuery = baseUrl.contains('?')
                 if (fp.isNotEmpty()) {
-                    sb.append("&id=").append(fp)
+                    sb.append(if (hasQuery) '&' else sep).append("id=").append(fp)
+                    hasQuery = true
                 }
                 if (lanIp.isNotEmpty() && lanIp != "127.0.0.1") {
-                    sb.append("&lan=").append(lanIp).append(":55225")
+                    sb.append(if (hasQuery) '&' else sep).append("lan=").append(lanIp).append(":55225")
                 }
                 val url = java.net.URL(sb.toString())
                 val conn = (network?.openConnection(url) ?: url.openConnection()) as java.net.HttpURLConnection
@@ -868,9 +888,41 @@ class GhostVpnService : VpnService() {
                 conn.requestMethod = "GET"
                 conn.setRequestProperty("User-Agent", "Vantablack-Android")
                 if (conn.responseCode in 200..299) {
-                    val text = conn.inputStream.bufferedReader().readText()
-                    val regex = Regex("\"([^\"]+)\"")
-                    regex.findAll(text).map { it.groupValues[1] }.toList()
+                    val text = conn.inputStream.bufferedReader().readText().trim()
+                    val parsed = ArrayList<String>()
+                    fun addIfEndpoint(raw: String) {
+                        val s = raw.trim()
+                        val colon = s.lastIndexOf(':')
+                        if (colon > 0 && colon < s.length - 1) {
+                            val port = s.substring(colon + 1).toIntOrNull()
+                            if (port != null && port in 1..65535) {
+                                parsed.add(s)
+                            }
+                        }
+                    }
+                    if (text.startsWith("[")) {
+                        val arr = org.json.JSONArray(text)
+                        for (i in 0 until arr.length()) {
+                            val item = arr.opt(i)
+                            if (item is String) addIfEndpoint(item)
+                            else if (item is org.json.JSONObject) {
+                                item.optString("endpoint").takeIf { it.isNotEmpty() }?.let(::addIfEndpoint)
+                                item.optString("addr").takeIf { it.isNotEmpty() }?.let(::addIfEndpoint)
+                            }
+                        }
+                    } else if (text.startsWith("{")) {
+                        val obj = org.json.JSONObject(text)
+                        val arr = obj.optJSONArray("peers") ?: org.json.JSONArray()
+                        for (i in 0 until arr.length()) {
+                            val item = arr.opt(i)
+                            if (item is String) addIfEndpoint(item)
+                            else if (item is org.json.JSONObject) {
+                                item.optString("endpoint").takeIf { it.isNotEmpty() }?.let(::addIfEndpoint)
+                                item.optString("addr").takeIf { it.isNotEmpty() }?.let(::addIfEndpoint)
+                            }
+                        }
+                    }
+                    parsed
                 } else {
                     emptyList()
                 }

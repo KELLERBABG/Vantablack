@@ -20,7 +20,15 @@ use vantablack_core::ghost::v2::{front, ws};
 pub(crate) struct TcpFrontBridge {
     local_addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
+}
+
+struct AliveGuard(Arc<AtomicBool>);
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Optional WSS mode encoding in the existing `sni` parameter:
@@ -40,6 +48,10 @@ fn parse_ws_target(raw: &str) -> Option<(String, String)> {
 impl TcpFrontBridge {
     pub(super) fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    pub(super) fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire) && !self.stop.load(Ordering::Relaxed)
     }
 
     pub(super) fn start_from_protected_fd(tcp_fd: i32, sni: String) -> Result<Self, String> {
@@ -64,6 +76,8 @@ impl TcpFrontBridge {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
+        let alive = Arc::new(AtomicBool::new(false));
+        let alive_flag = Arc::clone(&alive);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
         let join = std::thread::Builder::new()
@@ -112,6 +126,8 @@ impl TcpFrontBridge {
                             let _ = ready_tx.send(Err(format!("ws upgrade: {e}")));
                             return;
                         }
+                        alive_flag.store(true, Ordering::Release);
+                        let _alive_guard = AliveGuard(Arc::clone(&alive_flag));
                         let _ = ready_tx.send(Ok(()));
                         let (mut rd, mut wr) = tokio::io::split(tls);
                         while !stop_flag.load(Ordering::Relaxed) {
@@ -151,6 +167,8 @@ impl TcpFrontBridge {
                             return;
                         }
                     };
+                    alive_flag.store(true, Ordering::Release);
+                    let _alive_guard = AliveGuard(Arc::clone(&alive_flag));
                     let _ = ready_tx.send(Ok(()));
                     let (mut rd, mut wr) = tokio::io::split(tls);
                     while !stop_flag.load(Ordering::Relaxed) {
@@ -188,6 +206,7 @@ impl TcpFrontBridge {
             Ok(Ok(())) => Ok(Self {
                 local_addr,
                 stop,
+                alive,
                 join: Some(join),
             }),
             Ok(Err(err)) => {
